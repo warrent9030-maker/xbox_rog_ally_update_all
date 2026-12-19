@@ -14,6 +14,11 @@ three:
 4. **Armoury Crate SE** - opened at the end for anything only it delivers
    (for example MCU firmware).
 
+It comes with a simple window (`AllyUpdateAll-Gui.ps1`): two big buttons,
+**Check only** and **Update everything**, with the updater's output streaming
+into a log pane. The installer points the app shortcut at the window, so
+launching **Ally Update All** opens the GUI, not a console.
+
 ## Safety
 
 - A BIOS update is **never** run silently. The script asks first, and refuses

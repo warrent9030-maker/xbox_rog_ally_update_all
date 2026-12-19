@@ -20,15 +20,22 @@ $ErrorActionPreference = 'Stop'
 $installDir = Join-Path $env:USERPROFILE 'AllyUpdateAll'
 $source     = Join-Path $PSScriptRoot 'AllyUpdateAll.ps1'
 $target     = Join-Path $installDir 'AllyUpdateAll.ps1'
+$guiSource  = Join-Path $PSScriptRoot 'AllyUpdateAll-Gui.ps1'
+$guiTarget  = Join-Path $installDir 'AllyUpdateAll-Gui.ps1'
 
 if (-not (Test-Path $source)) {
     Write-Host "AllyUpdateAll.ps1 was not found next to this installer ($source)." -ForegroundColor Red
     exit 1
 }
+if (-not (Test-Path $guiSource)) {
+    Write-Host "AllyUpdateAll-Gui.ps1 was not found next to this installer ($guiSource)." -ForegroundColor Red
+    exit 1
+}
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 Copy-Item -Path $source -Destination $target -Force
-Write-Host "Copied the updater to $target"
+Copy-Item -Path $guiSource -Destination $guiTarget -Force
+Write-Host "Copied the updater and its window to $installDir"
 
 # Copy the icon too, when it sits next to this installer.
 $iconSource = Join-Path $PSScriptRoot 'icon.ico'
@@ -45,7 +52,7 @@ $shortcutPath = Join-Path $programsDir 'Ally Update All.lnk'
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$target`""
+$shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$guiTarget`""
 $shortcut.WorkingDirectory = $installDir
 if ($hasIcon) {
     $shortcut.IconLocation = "$iconTarget,0"
