@@ -19,6 +19,16 @@ It comes with a simple window (`AllyUpdateAll-Gui.ps1`): two big buttons,
 into a log pane. The installer points the app shortcut at the window, so
 launching **Ally Update All** opens the GUI, not a console.
 
+## Self-update
+
+Every run first checks this repository's `version.txt`. If a newer version
+of AllyUpdateAll has been published, the run downloads the three scripts
+from GitHub, keeps the old ones as `.bak` backups, and carries on with the
+new version (when launched from the GUI it finishes the current run and the
+new version takes effect from the next run). If GitHub is unreachable, the
+run just carries on with the version it has. Use `-SkipSelfUpdate` to turn
+the check off.
+
 ## Safety
 
 - A BIOS update is **never** run silently. The script asks first, and refuses
@@ -75,5 +85,9 @@ is still required. Not recommended.
   Crate still need step 4. Tip: while you are in there, turn on
   **Automatic Essential Update** in Update Center so those mostly do
   themselves in future.
-- Untested on real hardware as of 19 Dec 2026 - first run should be the
-  `-ReportOnly` one.
+- Untested on real hardware as of 19 Dec 2026. The first run is report only
+  automatically (a **Check only** run counts), so **Update everything** does
+  the real thing from the second run on.
+- From the GUI the script runs non-interactively: it never stops at a typed
+  prompt. A downloaded BIOS installer is left for you to run deliberately
+  (plugged in), and a needed restart is logged, not forced.

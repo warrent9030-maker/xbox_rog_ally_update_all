@@ -36,6 +36,11 @@
     Skip the confirmation prompt before running a downloaded ASUS BIOS package.
     AC power is still required. Not recommended.
 
+.PARAMETER NonInteractive
+    Never ask a typed question. Used by the GUI, which runs this script in a
+    hidden window: a Read-Host prompt there would hang forever, unseen.
+    Anything that would have prompted is logged and skipped instead.
+
 .NOTES
     Author: Warren Taylor with Muse
     Model : ROG Xbox Ally (2025) RC73YA. The ASUS URLs below are for this model;
@@ -48,10 +53,18 @@
 param(
     [switch]$ReportOnly,
     [switch]$AutoFirmware,
-    [switch]$ForceFull
+    [switch]$ForceFull,
+    [switch]$NonInteractive,
+    [switch]$SkipSelfUpdate,
+    [switch]$Relaunched
 )
 
 $ErrorActionPreference = 'Stop'
+
+# ------------------------------------------------------------- version ------
+$ScriptVersion = '1.2.0'
+$UpdateBaseUrl = 'https://raw.githubusercontent.com/warrent9030-maker/xbox_rog_ally_update_all/main'
+$UpdateFiles   = @('AllyUpdateAll.ps1', 'AllyUpdateAll-Gui.ps1', 'Install-AllyUpdateAll.ps1')
 
 # ---------------------------------------------------------------- config ----
 $ModelName   = 'ROG Xbox Ally (RC73YA)'
@@ -67,6 +80,9 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     if ($ReportOnly)   { $argList += '-ReportOnly' }
     if ($AutoFirmware) { $argList += '-AutoFirmware' }
     if ($ForceFull)    { $argList += '-ForceFull' }
+    if ($NonInteractive) { $argList += '-NonInteractive' }
+    if ($SkipSelfUpdate) { $argList += '-SkipSelfUpdate' }
+    if ($Relaunched)     { $argList += '-Relaunched' }
     Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     exit
 }
@@ -104,6 +120,55 @@ if (-not $ForceFull -and -not $ReportOnly -and -not (Test-Path $firstRunMarker))
     Write-Log 'Run it again afterwards for the real update run (or use -ForceFull to skip this safety run).' 'Yellow'
 }
 if ($ReportOnly -and -not $forcedReport) { Write-Log 'REPORT ONLY mode: nothing will be downloaded or installed.' 'Yellow' }
+
+# ------------------------------------------------- self-update from GitHub -
+if (-not $SkipSelfUpdate -and -not $Relaunched) {
+    try {
+        Write-Log "Checking GitHub for a newer AllyUpdateAll (this version: $ScriptVersion)..."
+        $remoteVersionText = (Invoke-WebRequest -Uri "$UpdateBaseUrl/version.txt" -UseBasicParsing -TimeoutSec 15).Content.Trim()
+        $remoteVersion = [version]$remoteVersionText
+        if ($remoteVersion -gt [version]$ScriptVersion) {
+            Write-Log ("AllyUpdateAll {0} is available. Downloading it..." -f $remoteVersionText) 'Yellow'
+            $stageDir = Join-Path $WorkFolder 'self-update'
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+            foreach ($fileName in $UpdateFiles) {
+                Invoke-WebRequest -Uri "$UpdateBaseUrl/$fileName" -OutFile (Join-Path $stageDir $fileName) -TimeoutSec 60
+            }
+            foreach ($fileName in $UpdateFiles) {
+                $staged = Join-Path $stageDir $fileName
+                $dest = Join-Path $PSScriptRoot $fileName
+                if ((Test-Path $staged) -and (Get-Item $staged).Length -gt 0) {
+                    if (Test-Path $dest) { Copy-Item $dest "$dest.bak" -Force }
+                    Copy-Item $staged $dest -Force
+                }
+            }
+            Write-Log ("Updated to {0}. Backups of the old files are saved as .bak next to them." -f $remoteVersionText) 'Green'
+
+            if ($NonInteractive) {
+                # The GUI launched us hidden with output redirected, so a
+                # relaunch would lose the log stream. The new files are in
+                # place and take effect from the next run; carry on with the
+                # version already loaded for this run.
+                Write-Log 'The new version takes effect from the next run.' 'Yellow'
+            }
+            else {
+                Write-Log 'Restarting with the new version...'
+                $relaunchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Relaunched')
+                if ($ReportOnly)   { $relaunchArgs += '-ReportOnly' }
+                if ($AutoFirmware) { $relaunchArgs += '-AutoFirmware' }
+                if ($ForceFull)    { $relaunchArgs += '-ForceFull' }
+                Start-Process powershell.exe -ArgumentList $relaunchArgs
+                exit
+            }
+        }
+        else {
+            Write-Log 'AllyUpdateAll is up to date.' 'Green'
+        }
+    }
+    catch {
+        Write-Log ("Self-update check failed ({0}). Carrying on with version {1}." -f $_.Exception.Message, $ScriptVersion) 'Yellow'
+    }
+}
 
 # ------------------------------------------- step 1: Windows Update -------
 Write-Section 'Step 1 of 4: Windows Update (OS, drivers, firmware offered by Windows)'
@@ -167,11 +232,11 @@ try {
     }
     elseif ($ReportOnly) {
         Write-Log 'Apps with updates available:'
-        winget upgrade --accept-source-agreements | Tee-Object -FilePath $LogFile -Append
+        winget upgrade --accept-source-agreements --disable-interactivity | Tee-Object -FilePath $LogFile -Append
     }
     else {
         Write-Log 'Upgrading all apps (this includes the Xbox app, Game Bar and Armoury Crate)...'
-        winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements |
+        winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements --disable-interactivity |
             Tee-Object -FilePath $LogFile -Append
         Write-Log 'winget upgrade finished.'
     }
@@ -210,8 +275,10 @@ try {
         else {
             Write-Log ("A newer BIOS is available: installed {0}, latest {1}." -f $installedVer, $latestVer) 'Yellow'
 
-            $dlMatch = [regex]::Match($html, 'https://dlcdnets\.asus\.com/[^"''\s]+?\.zip')
-            if (-not $ReportOnly -and $dlMatch.Success) {
+            $dlCandidates = [regex]::Matches($html, 'https://dlcdnets\.asus\.com/[^"''\s]+?\.zip')
+            $dlMatch = $dlCandidates | Where-Object { $_.Value -match 'BIOS' } | Select-Object -First 1
+            if (-not $dlMatch -and $dlCandidates.Count -gt 0) { $dlMatch = $dlCandidates[0] }
+            if (-not $ReportOnly -and $dlMatch -and $dlMatch.Success) {
                 $zipPath = Join-Path $WorkFolder ("BIOS-{0}.zip" -f $latestVer)
                 Write-Log ("Downloading official package: {0}" -f $dlMatch.Value)
                 Invoke-WebRequest -Uri $dlMatch.Value -OutFile $zipPath -TimeoutSec 600
@@ -224,15 +291,21 @@ try {
                 }
                 else {
                     # Safety gate: firmware only on AC power.
-                    $battery = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
-                    $onAc = $battery -and ($battery.BatteryStatus -eq 2)
+                    # BatteryStatus 2 is only one AC state (3 = fully charged,
+                    # 6-9 = charging variants), so ask Windows directly.
+                    Add-Type -AssemblyName System.Windows.Forms
+                    $onAc = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -eq 'Online'
                     if (-not $onAc) {
                         Write-Log 'NOT running the BIOS update: the Ally is not plugged into AC power.' 'Red'
                         Write-Log ("Plug in, then run the installer yourself: {0}" -f $exe.FullName) 'Yellow'
                     }
                     else {
                         $go = $AutoFirmware
-                        if (-not $go) {
+                        if (-not $go -and $NonInteractive) {
+                            Write-Log 'Not running the BIOS installer from the GUI: firmware needs a deliberate yes.' 'Yellow'
+                            Write-Log ("Run it yourself when ready (plugged in): {0}" -f $exe.FullName) 'Yellow'
+                        }
+                        elseif (-not $go) {
                             $answer = Read-Host "Run the BIOS installer now ($($exe.Name))? Type Y to continue"
                             $go = ($answer -eq 'Y' -or $answer -eq 'y')
                         }
@@ -242,7 +315,7 @@ try {
                             $rebootNeeded = $true
                             Write-Log 'BIOS installer finished.'
                         }
-                        else {
+                        elseif (-not $NonInteractive) {
                             Write-Log ("Skipped. You can run it later from: {0}" -f $exe.FullName) 'Yellow'
                         }
                     }
@@ -281,13 +354,18 @@ catch {
 # ------------------------------------------------------------- summary ------
 Write-Section 'Summary'
 Write-Log "Done. Log saved to $LogFile"
-if ($forcedReport) {
+if ($ReportOnly) {
     New-Item -ItemType File -Force -Path $firstRunMarker | Out-Null
-    Write-Log 'First run complete. The next run will do the full update.' 'Green'
+    if ($forcedReport) {
+        Write-Log 'First run complete. The next run will do the full update.' 'Green'
+    }
 }
 if ($rebootNeeded) {
     Write-Log 'A restart is needed to finish installing updates.' 'Yellow'
-    if (-not $ReportOnly) {
+    if (-not $ReportOnly -and $NonInteractive) {
+        Write-Log 'Restart when you are ready to finish the updates.' 'Yellow'
+    }
+    elseif (-not $ReportOnly) {
         $answer = Read-Host 'Restart now? Type Y to restart'
         if ($answer -eq 'Y' -or $answer -eq 'y') {
             Restart-Computer
