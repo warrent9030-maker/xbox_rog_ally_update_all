@@ -51,7 +51,9 @@ Run the installer once:
 powershell -ExecutionPolicy Bypass -File .\Install-AllyUpdateAll.ps1
 ```
 
-It copies the updater to `AllyUpdateAll` in your user profile and creates a
+It copies the updater to `AllyUpdateAll` in your user profile (the app icon
+is built into the installer, so a plain GitHub download gets it too) and
+creates a
 Start Menu app called **Ally Update All**, set to run as administrator.
 Because it is a Start Menu app, it also appears in the Xbox full screen
 experience under **My Library > My apps**, so the whole update run is one

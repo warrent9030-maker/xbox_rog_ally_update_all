@@ -62,7 +62,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ------------------------------------------------------------- version ------
-$ScriptVersion = '1.2.2'
+$ScriptVersion = '1.2.3'
 $UpdateBaseUrl = 'https://raw.githubusercontent.com/warrent9030-maker/xbox_rog_ally_update_all/main'
 $UpdateFiles   = @('AllyUpdateAll.ps1', 'AllyUpdateAll-Gui.ps1', 'Install-AllyUpdateAll.ps1')
 
