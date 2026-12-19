@@ -92,20 +92,46 @@ $form.Controls.Add($logBox)
 # ------------------------------------------------------------- run logic ----
 $script:proc = $null
 $script:outFile = $null
+$script:errFile = $null
 $script:readPos = 0
+$script:errPos = 0
+
+function Read-NewText {
+    param([string]$Path, [ref]$Pos)
+    if (-not $Path -or -not (Test-Path $Path)) { return '' }
+    try {
+        # Read the whole file each tick (it is only a log): the child writes
+        # UTF-16, and re-reading lets .NET detect that from the BOM every
+        # time, where seeking to a byte offset would garble later chunks.
+        # Share ReadWrite so reading never fights the child still writing.
+        $stream = New-Object System.IO.FileStream($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $reader = New-Object System.IO.StreamReader($stream, $true)
+            $text = $reader.ReadToEnd()
+        }
+        finally { $stream.Dispose() }
+        if ($text.Length -le $Pos.Value) { return '' }
+        $new = $text.Substring($Pos.Value)
+        $Pos.Value = $text.Length
+        return $new
+    }
+    catch { return '' }
+}
+
+function Update-LogPane {
+    $newOut = Read-NewText -Path $script:outFile -Pos ([ref]$script:readPos)
+    if ($newOut) { $logBox.AppendText($newOut) }
+    $newErr = Read-NewText -Path $script:errFile -Pos ([ref]$script:errPos)
+    if ($newErr) { $logBox.AppendText($newErr) }
+}
 
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 400
 
 $timer.Add_Tick({
-    if ($script:outFile -and (Test-Path $script:outFile)) {
-        $text = [System.IO.File]::ReadAllText($script:outFile)
-        if ($text.Length -gt $script:readPos) {
-            $logBox.AppendText($text.Substring($script:readPos))
-            $script:readPos = $text.Length
-        }
-    }
+    Update-LogPane
     if ($script:proc -and $script:proc.HasExited) {
+        Update-LogPane
         $timer.Stop()
         $btnCheck.Enabled = $true
         $btnUpdate.Enabled = $true
@@ -127,15 +153,21 @@ function Start-AllyRun {
     $status.Text = $StatusText
     $logBox.Clear()
     $script:readPos = 0
-    $script:outFile = Join-Path $env:TEMP ("AllyUpdateAll-gui-{0}.log" -f (Get-Date -Format 'yyyyMMddHHmmss'))
+    $script:errPos = 0
+    $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+    $script:outFile = Join-Path $env:TEMP ("AllyUpdateAll-gui-{0}.log" -f $stamp)
+    $script:errFile = Join-Path $env:TEMP ("AllyUpdateAll-gui-{0}.err.log" -f $stamp)
 
+    # -NonInteractive: the core script runs hidden here, so it must never
+    # stop at a typed prompt nobody can see or answer.
     $argList = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', "`"$coreScript`""
+        '-File', "`"$coreScript`"", '-NonInteractive'
     ) + $ExtraArgs
 
     $script:proc = Start-Process powershell.exe -ArgumentList $argList `
-        -RedirectStandardOutput $script:outFile -WindowStyle Hidden -PassThru
+        -RedirectStandardOutput $script:outFile -RedirectStandardError $script:errFile `
+        -WindowStyle Hidden -PassThru
     $timer.Start()
 }
 
@@ -143,8 +175,18 @@ $btnCheck.Add_Click({ Start-AllyRun -ExtraArgs @('-ReportOnly') -StatusText 'Che
 $btnUpdate.Add_Click({ Start-AllyRun -ExtraArgs @() -StatusText 'Updating...' })
 
 $form.Add_FormClosing({
+    param($sender, $e)
     if ($script:proc -and -not $script:proc.HasExited) {
-        $script:proc.Kill()
+        $choice = [System.Windows.Forms.MessageBox]::Show(
+            'An update run is still going. Closing now stops it mid-run. Close anyway?',
+            'Ally Update All', 'YesNo', 'Warning')
+        if ($choice -ne 'Yes') {
+            $e.Cancel = $true
+            return
+        }
+        # Kill the whole tree, not just the shell, so winget and friends
+        # are not left running unseen.
+        & taskkill.exe /PID $script:proc.Id /T /F | Out-Null
     }
 })
 
