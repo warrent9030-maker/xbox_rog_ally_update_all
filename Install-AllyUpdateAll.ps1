@@ -3,8 +3,9 @@
     Installs AllyUpdateAll as a Start Menu app called "Ally Update All".
 
 .DESCRIPTION
-    Copies AllyUpdateAll.ps1 to a permanent folder in your user profile and
-    creates a Start Menu shortcut that runs it as administrator.
+    Copies AllyUpdateAll.ps1, AllyUpdateAll-Gui.ps1 and (when present)
+    icon.ico to a permanent folder in your user profile, and creates a
+    Start Menu shortcut that opens the GUI as administrator.
 
     Because the shortcut is a Start Menu app, it also shows up in the Xbox
     full screen experience under My Library > My apps, so you can launch the

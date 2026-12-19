@@ -62,7 +62,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ------------------------------------------------------------- version ------
-$ScriptVersion = '1.2.1'
+$ScriptVersion = '1.2.2'
 $UpdateBaseUrl = 'https://raw.githubusercontent.com/warrent9030-maker/xbox_rog_ally_update_all/main'
 $UpdateFiles   = @('AllyUpdateAll.ps1', 'AllyUpdateAll-Gui.ps1', 'Install-AllyUpdateAll.ps1')
 
@@ -93,7 +93,7 @@ function Write-Log {
     param([string]$Message, [string]$Colour = 'Gray')
     $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message
     Write-Host $line -ForegroundColor $Colour
-    Add-Content -Path $LogFile -Value $line
+    Add-Content -Path $LogFile -Value $line -Encoding UTF8
 }
 
 function Write-Section {
@@ -105,6 +105,8 @@ function Write-Section {
 }
 
 $rebootNeeded = $false
+$failCount = 0
+$wuSearchOk = $false
 
 Write-Section "AllyUpdateAll - $ModelName"
 Write-Log "Log file: $LogFile"
@@ -122,24 +124,49 @@ if (-not $ForceFull -and -not $ReportOnly -and -not (Test-Path $firstRunMarker))
 if ($ReportOnly -and -not $forcedReport) { Write-Log 'REPORT ONLY mode: nothing will be downloaded or installed.' 'Yellow' }
 
 # ------------------------------------------------- self-update from GitHub -
-if (-not $SkipSelfUpdate -and -not $Relaunched) {
+# Report-only runs skip self-update entirely: "changes nothing" means nothing.
+if ($ReportOnly) {
+    Write-Log 'Report only: skipping the self-update check.'
+}
+elseif (-not $SkipSelfUpdate -and -not $Relaunched) {
+    $stageDir = Join-Path $WorkFolder 'self-update'
+    $remoteVersionText = $null
     try {
         Write-Log "Checking GitHub for a newer AllyUpdateAll (this version: $ScriptVersion)..."
         $remoteVersionText = (Invoke-WebRequest -Uri "$UpdateBaseUrl/version.txt" -UseBasicParsing -TimeoutSec 15).Content.Trim()
-        $remoteVersion = [version]$remoteVersionText
-        if ($remoteVersion -gt [version]$ScriptVersion) {
+        if ([version]$remoteVersionText -gt [version]$ScriptVersion) {
             Write-Log ("AllyUpdateAll {0} is available. Downloading it..." -f $remoteVersionText) 'Yellow'
-            $stageDir = Join-Path $WorkFolder 'self-update'
             New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
             foreach ($fileName in $UpdateFiles) {
                 Invoke-WebRequest -Uri "$UpdateBaseUrl/$fileName" -OutFile (Join-Path $stageDir $fileName) -TimeoutSec 60
+                $stagedFile = Join-Path $stageDir $fileName
+                if (-not (Test-Path $stagedFile) -or (Get-Item $stagedFile).Length -eq 0) {
+                    throw "Downloaded $fileName is missing or empty."
+                }
             }
+        }
+        else {
+            Write-Log 'AllyUpdateAll is up to date.' 'Green'
+            $remoteVersionText = $null
+        }
+    }
+    catch {
+        Write-Log ("Self-update check or download failed ({0}). Carrying on with version {1}." -f $_.Exception.Message, $ScriptVersion) 'Yellow'
+        $remoteVersionText = $null
+    }
+
+    if ($remoteVersionText) {
+        # Replace all three scripts as a set, verifying each copy landed.
+        # If anything fails partway, roll every file back from its .bak so
+        # the installed set is never a mix of old and new versions.
+        try {
             foreach ($fileName in $UpdateFiles) {
                 $staged = Join-Path $stageDir $fileName
                 $dest = Join-Path $PSScriptRoot $fileName
-                if ((Test-Path $staged) -and (Get-Item $staged).Length -gt 0) {
-                    if (Test-Path $dest) { Copy-Item $dest "$dest.bak" -Force }
-                    Copy-Item $staged $dest -Force
+                if (Test-Path $dest) { Copy-Item $dest "$dest.bak" -Force }
+                Copy-Item $staged $dest -Force
+                if ((Get-Item $dest).Length -ne (Get-Item $staged).Length) {
+                    throw "Copy of $fileName did not verify."
                 }
             }
             Write-Log ("Updated to {0}. Backups of the old files are saved as .bak next to them." -f $remoteVersionText) 'Green'
@@ -154,19 +181,20 @@ if (-not $SkipSelfUpdate -and -not $Relaunched) {
             else {
                 Write-Log 'Restarting with the new version...'
                 $relaunchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Relaunched')
-                if ($ReportOnly)   { $relaunchArgs += '-ReportOnly' }
                 if ($AutoFirmware) { $relaunchArgs += '-AutoFirmware' }
                 if ($ForceFull)    { $relaunchArgs += '-ForceFull' }
                 Start-Process powershell.exe -ArgumentList $relaunchArgs
                 exit
             }
         }
-        else {
-            Write-Log 'AllyUpdateAll is up to date.' 'Green'
+        catch {
+            Write-Log ("Self-update failed partway ({0}). Rolling back to version {1}." -f $_.Exception.Message, $ScriptVersion) 'Red'
+            foreach ($fileName in $UpdateFiles) {
+                $dest = Join-Path $PSScriptRoot $fileName
+                if (Test-Path "$dest.bak") { Copy-Item "$dest.bak" $dest -Force }
+            }
+            Write-Log 'Rolled back. Carrying on with the previous version.' 'Yellow'
         }
-    }
-    catch {
-        Write-Log ("Self-update check failed ({0}). Carrying on with version {1}." -f $_.Exception.Message, $ScriptVersion) 'Yellow'
     }
 }
 
@@ -178,6 +206,7 @@ try {
     $wuSearcher = $wuSession.CreateUpdateSearcher()
     Write-Log 'Searching Windows Update...'
     $searchResult = $wuSearcher.Search('IsInstalled=0 and IsHidden=0')
+    $wuSearchOk = $true
     $updates = $searchResult.Updates
 
     if ($updates.Count -eq 0) {
@@ -213,6 +242,7 @@ try {
                 Write-Log ("Installing {0} update(s)..." -f $toInstall.Count)
                 $installResult = $installer.Install()
                 Write-Log ("Install result code: {0} (2 = succeeded, 3 = succeeded with errors)" -f $installResult.ResultCode)
+                if ($installResult.ResultCode -ne 2 -and $installResult.ResultCode -ne 3) { $failCount++ }
                 if ($installResult.RebootRequired) { $rebootNeeded = $true }
             }
         }
@@ -220,6 +250,7 @@ try {
 }
 catch {
     Write-Log ("Windows Update step failed: {0}" -f $_.Exception.Message) 'Red'
+    $failCount++
 }
 
 # ------------------------------------------- step 2: Store apps (winget) --
@@ -232,17 +263,29 @@ try {
     }
     elseif ($ReportOnly) {
         Write-Log 'Apps with updates available:'
-        winget upgrade --accept-source-agreements --disable-interactivity | Tee-Object -FilePath $LogFile -Append
+        $wingetOut = winget upgrade --accept-source-agreements --disable-interactivity
+        $wingetOut | ForEach-Object { Write-Log $_ }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log ("winget exited with code {0}." -f $LASTEXITCODE) 'Yellow'
+            $failCount++
+        }
     }
     else {
         Write-Log 'Upgrading all apps (this includes the Xbox app, Game Bar and Armoury Crate)...'
-        winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements --disable-interactivity |
-            Tee-Object -FilePath $LogFile -Append
-        Write-Log 'winget upgrade finished.'
+        $wingetOut = winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements --disable-interactivity
+        $wingetOut | ForEach-Object { Write-Log $_ }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log ("winget upgrade finished with errors (exit code {0})." -f $LASTEXITCODE) 'Red'
+            $failCount++
+        }
+        else {
+            Write-Log 'winget upgrade finished.'
+        }
     }
 }
 catch {
     Write-Log ("winget step failed: {0}" -f $_.Exception.Message) 'Red'
+    $failCount++
 }
 
 # ------------------------------------------- step 3: ASUS BIOS check ------
@@ -278,13 +321,22 @@ try {
             $dlCandidates = [regex]::Matches($html, 'https://dlcdnets\.asus\.com/[^"''\s]+?\.zip')
             $dlMatch = $dlCandidates | Where-Object { $_.Value -match 'BIOS' } | Select-Object -First 1
             if (-not $dlMatch -and $dlCandidates.Count -gt 0) { $dlMatch = $dlCandidates[0] }
+            # The download has to be for this model and, ideally, this
+            # version. A page-layout change must not pair the announced
+            # version with some other package.
+            if ($dlMatch -and $dlMatch.Value -notmatch 'RC73YA' -and $dlMatch.Value -notmatch [string]$latestVer) {
+                Write-Log ("The download link found ({0}) does not mention this model or BIOS {1}, so it will not be downloaded automatically." -f $dlMatch.Value, $latestVer) 'Yellow'
+                $dlMatch = $null
+            }
             if (-not $ReportOnly -and $dlMatch -and $dlMatch.Success) {
                 $zipPath = Join-Path $WorkFolder ("BIOS-{0}.zip" -f $latestVer)
                 Write-Log ("Downloading official package: {0}" -f $dlMatch.Value)
                 Invoke-WebRequest -Uri $dlMatch.Value -OutFile $zipPath -TimeoutSec 600
                 $extractTo = Join-Path $WorkFolder ("BIOS-{0}" -f $latestVer)
                 Expand-Archive -Path $zipPath -DestinationPath $extractTo -Force
-                $exe = Get-ChildItem -Path $extractTo -Recurse -Filter *.exe | Select-Object -First 1
+                $allExes = Get-ChildItem -Path $extractTo -Recurse -Filter *.exe
+                $exe = $allExes | Where-Object { $_.Name -match 'BIOS|RC73YA' } | Select-Object -First 1
+                if (-not $exe) { $exe = $allExes | Select-Object -First 1 }
 
                 if (-not $exe) {
                     Write-Log "Downloaded, but no installer .exe was found inside. Files are in $extractTo" 'Yellow'
@@ -300,12 +352,21 @@ try {
                         Write-Log ("Plug in, then run the installer yourself: {0}" -f $exe.FullName) 'Yellow'
                     }
                     else {
-                        $go = $AutoFirmware
-                        if (-not $go -and $NonInteractive) {
+                        $go = $false
+                        if ($AutoFirmware -and $NonInteractive) {
+                            # -AutoFirmware must never combine with a hidden
+                            # window: that would be a silent firmware run.
+                            Write-Log 'Not running the BIOS installer: -AutoFirmware is refused when running non-interactively.' 'Yellow'
+                            Write-Log ("Run it yourself when ready (plugged in): {0}" -f $exe.FullName) 'Yellow'
+                        }
+                        elseif ($AutoFirmware) {
+                            $go = $true
+                        }
+                        elseif ($NonInteractive) {
                             Write-Log 'Not running the BIOS installer from the GUI: firmware needs a deliberate yes.' 'Yellow'
                             Write-Log ("Run it yourself when ready (plugged in): {0}" -f $exe.FullName) 'Yellow'
                         }
-                        elseif (-not $go) {
+                        else {
                             $answer = Read-Host "Run the BIOS installer now ($($exe.Name))? Type Y to continue"
                             $go = ($answer -eq 'Y' -or $answer -eq 'y')
                         }
@@ -329,6 +390,7 @@ try {
 }
 catch {
     Write-Log ("ASUS BIOS check failed: {0}" -f $_.Exception.Message) 'Red'
+    $failCount++
 }
 
 # ------------------------------------------- step 4: Armoury Crate --------
@@ -354,7 +416,7 @@ catch {
 # ------------------------------------------------------------- summary ------
 Write-Section 'Summary'
 Write-Log "Done. Log saved to $LogFile"
-if ($ReportOnly) {
+if ($ReportOnly -and $wuSearchOk) {
     New-Item -ItemType File -Force -Path $firstRunMarker | Out-Null
     if ($forcedReport) {
         Write-Log 'First run complete. The next run will do the full update.' 'Green'
@@ -374,4 +436,8 @@ if ($rebootNeeded) {
 }
 else {
     Write-Log 'No restart is pending.' 'Green'
+}
+if ($failCount -gt 0) {
+    Write-Log ("{0} step(s) reported problems. See the log above for details." -f $failCount) 'Red'
+    exit 1
 }

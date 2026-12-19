@@ -21,18 +21,24 @@ launching **Ally Update All** opens the GUI, not a console.
 
 ## Self-update
 
-Every run first checks this repository's `version.txt`. If a newer version
-of AllyUpdateAll has been published, the run downloads the three scripts
-from GitHub, keeps the old ones as `.bak` backups, and carries on with the
-new version (when launched from the GUI it finishes the current run and the
-new version takes effect from the next run). If GitHub is unreachable, the
-run just carries on with the version it has. Use `-SkipSelfUpdate` to turn
-the check off.
+Every full run first checks this repository's `version.txt` (report-only
+runs skip it, so a check really does change nothing). If a newer version of
+AllyUpdateAll has been published, the run downloads the three scripts from
+GitHub, replaces them as a set with each copy verified, and rolls back from
+the `.bak` backups if anything fails partway, so the installed set is never
+a mix of old and new. It then carries on with the new version (when launched
+from the GUI it finishes the current run and the new version takes effect
+from the next run). If GitHub is unreachable, the run just carries on with
+the version it has. Use `-SkipSelfUpdate` to turn the check off.
 
 ## Safety
 
 - A BIOS update is **never** run silently. The script asks first, and refuses
-  to run the installer unless the Ally is plugged into AC power.
+  to run the installer unless the Ally is plugged into AC power. The only
+  exception is if you deliberately pass `-AutoFirmware` on the command line,
+  and even that is refused when the script is running non-interactively (for
+  example from the GUI). The downloaded package also has to mention this
+  model or the detected BIOS version before the script will touch it.
 - Everything the ASUS step downloads comes from `dlcdnets.asus.com`, the
   official ASUS download host, linked from the model's own support page.
 - Every run writes a timestamped log to `Downloads\AllyUpdateAll\`.

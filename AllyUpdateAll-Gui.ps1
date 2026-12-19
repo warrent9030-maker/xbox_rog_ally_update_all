@@ -165,10 +165,19 @@ function Start-AllyRun {
         '-File', "`"$coreScript`"", '-NonInteractive'
     ) + $ExtraArgs
 
-    $script:proc = Start-Process powershell.exe -ArgumentList $argList `
-        -RedirectStandardOutput $script:outFile -RedirectStandardError $script:errFile `
-        -WindowStyle Hidden -PassThru
-    $timer.Start()
+    try {
+        $script:proc = Start-Process powershell.exe -ArgumentList $argList `
+            -RedirectStandardOutput $script:outFile -RedirectStandardError $script:errFile `
+            -WindowStyle Hidden -PassThru
+        $timer.Start()
+    }
+    catch {
+        $script:proc = $null
+        $btnCheck.Enabled = $true
+        $btnUpdate.Enabled = $true
+        $status.Text = 'Could not start the updater.'
+        $logBox.AppendText("Failed to start AllyUpdateAll.ps1: $($_.Exception.Message)`r`n")
+    }
 }
 
 $btnCheck.Add_Click({ Start-AllyRun -ExtraArgs @('-ReportOnly') -StatusText 'Checking...' })
