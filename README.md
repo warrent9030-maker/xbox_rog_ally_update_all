@@ -1,0 +1,69 @@
+# AllyUpdateAll
+
+One script that updates a **ROG Xbox Ally (2025, RC73YA)** in all the places
+ASUS and Microsoft scatter its updates, because no existing tool covers all
+three:
+
+1. **Windows Update** - OS updates plus any driver and firmware updates
+   Windows offers, installed through the Windows Update Agent API.
+2. **Microsoft Store apps** - via `winget upgrade --all`, which covers the
+   Xbox app, Game Bar and Armoury Crate itself.
+3. **ASUS BIOS** - the script reads the installed BIOS version, checks the
+   official ASUS support page for this model, and downloads the official
+   "BIOS Update for Windows" package if a newer one exists.
+4. **Armoury Crate SE** - opened at the end for anything only it delivers
+   (for example MCU firmware).
+
+## Safety
+
+- A BIOS update is **never** run silently. The script asks first, and refuses
+  to run the installer unless the Ally is plugged into AC power.
+- Everything the ASUS step downloads comes from `dlcdnets.asus.com`, the
+  official ASUS download host, linked from the model's own support page.
+- Every run writes a timestamped log to `Downloads\AllyUpdateAll\`.
+
+## One-click from the Xbox apps list (recommended)
+
+Run the installer once:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Install-AllyUpdateAll.ps1
+```
+
+It copies the updater to `AllyUpdateAll` in your user profile and creates a
+Start Menu app called **Ally Update All**, set to run as administrator.
+Because it is a Start Menu app, it also appears in the Xbox full screen
+experience under **My Library > My apps**, so the whole update run is one
+controller click from the Xbox home screen. The only manual touch is the
+Windows admin prompt on launch, which needs a tap.
+
+## How to run
+
+First run, look before you leap:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\AllyUpdateAll.ps1 -ReportOnly
+```
+
+Normal run (it re-launches itself as administrator):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\AllyUpdateAll.ps1
+```
+
+Optional: `-AutoFirmware` skips the "run the BIOS installer?" prompt. AC power
+is still required. Not recommended.
+
+## Notes and limits
+
+- Built for the ROG Xbox Ally RC73YA. For another Ally model, change
+  `$AsusBiosUrl` (and `$ModelName`) near the top of the script.
+- If ASUS changes the layout of the support page, the BIOS version check
+  reports that it could not read the page and points you at Armoury Crate's
+  Update Center instead of guessing.
+- MCU and other small firmware packages that ASUS only ships through Armoury
+  Crate still need step 4. Tip: while you are in there, turn on
+  **Automatic Essential Update** in Update Center so those mostly do
+  themselves in future.
+- Untested on real hardware as of 19 Dec 2026 - first run should be the
+  `-ReportOnly` one.

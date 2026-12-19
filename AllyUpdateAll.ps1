@@ -1,0 +1,277 @@
+<#
+.SYNOPSIS
+    AllyUpdateAll - one run that updates a ROG Xbox Ally (RC73YA) in all three places:
+    Windows Update, Microsoft Store apps (via winget), and ASUS BIOS/firmware checks.
+
+.DESCRIPTION
+    Built because the ROG Xbox Ally splits its updates across Windows Update,
+    the Microsoft Store and Armoury Crate SE, and no existing tool covers all three.
+
+    What it does, in order:
+      1. Windows Update - searches, downloads and installs everything pending,
+         including optional driver and firmware updates offered by Windows.
+      2. Store and app updates - runs winget upgrade --all, which covers the
+         Microsoft Store apps (Xbox app, Game Bar, Armoury Crate itself) plus
+         any other winget-managed apps.
+      3. ASUS BIOS check - reads the installed BIOS version, checks the ASUS
+         support page for this model, and if a newer BIOS exists, downloads the
+         official "BIOS Update for Windows" package. It will NOT run a BIOS
+         update silently: it asks first, and refuses unless the Ally is plugged
+         into AC power.
+      4. Opens Armoury Crate SE at the end for anything only it can deliver
+         (for example MCU firmware), so there is one last place to glance at
+         instead of three to remember.
+
+    Run -ReportOnly first if you just want to see what is pending.
+
+.PARAMETER ReportOnly
+    Only report what would be updated. Downloads and installs nothing.
+
+.PARAMETER AutoFirmware
+    Skip the confirmation prompt before running a downloaded ASUS BIOS package.
+    AC power is still required. Not recommended.
+
+.NOTES
+    Author: Warren Taylor with Muse
+    Model : ROG Xbox Ally (2025) RC73YA. The ASUS URLs below are for this model;
+            change them if you adapt this for another Ally.
+    Needs : Windows 11, PowerShell 5.1 or later, winget (App Installer).
+    Run as administrator - the script re-launches itself elevated if needed.
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$ReportOnly,
+    [switch]$AutoFirmware
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------- config ----
+$ModelName   = 'ROG Xbox Ally (RC73YA)'
+$AsusBiosUrl = 'https://rog.asus.com/gaming-handhelds/rog-ally/rog-xbox-ally-2025/helpdesk_bios/'
+$WorkFolder  = Join-Path $env:USERPROFILE 'Downloads\AllyUpdateAll'
+$LogFile     = Join-Path $WorkFolder ("AllyUpdateAll-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+
+# ------------------------------------------------------------ elevation -----
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host 'Re-launching as administrator...'
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+    if ($ReportOnly)   { $argList += '-ReportOnly' }
+    if ($AutoFirmware) { $argList += '-AutoFirmware' }
+    Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+    exit
+}
+
+New-Item -ItemType Directory -Force -Path $WorkFolder | Out-Null
+
+function Write-Log {
+    param([string]$Message, [string]$Colour = 'Gray')
+    $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message
+    Write-Host $line -ForegroundColor $Colour
+    Add-Content -Path $LogFile -Value $line
+}
+
+function Write-Section {
+    param([string]$Title)
+    Write-Log ''
+    Write-Log ('=' * 70) 'Cyan'
+    Write-Log $Title 'Cyan'
+    Write-Log ('=' * 70) 'Cyan'
+}
+
+$rebootNeeded = $false
+
+Write-Section "AllyUpdateAll - $ModelName"
+Write-Log "Log file: $LogFile"
+if ($ReportOnly) { Write-Log 'REPORT ONLY mode: nothing will be downloaded or installed.' 'Yellow' }
+
+# ------------------------------------------- step 1: Windows Update -------
+Write-Section 'Step 1 of 4: Windows Update (OS, drivers, firmware offered by Windows)'
+
+try {
+    $wuSession  = New-Object -ComObject Microsoft.Update.Session
+    $wuSearcher = $wuSession.CreateUpdateSearcher()
+    Write-Log 'Searching Windows Update...'
+    $searchResult = $wuSearcher.Search('IsInstalled=0 and IsHidden=0')
+    $updates = $searchResult.Updates
+
+    if ($updates.Count -eq 0) {
+        Write-Log 'Windows Update: nothing pending.' 'Green'
+    }
+    else {
+        Write-Log ("Windows Update: {0} update(s) pending:" -f $updates.Count)
+        for ($i = 0; $i -lt $updates.Count; $i++) {
+            Write-Log ('  - {0}' -f $updates.Item($i).Title)
+        }
+
+        if (-not $ReportOnly) {
+            $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
+            for ($i = 0; $i -lt $updates.Count; $i++) {
+                $u = $updates.Item($i)
+                if (-not $u.EulaAccepted) { $u.AcceptEula() }
+                [void]$toDownload.Add($u)
+            }
+
+            $downloader = $wuSession.CreateUpdateDownloader()
+            $downloader.Updates = $toDownload
+            Write-Log 'Downloading...'
+            [void]$downloader.Download()
+
+            $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+            for ($i = 0; $i -lt $toDownload.Count; $i++) {
+                if ($toDownload.Item($i).IsDownloaded) { [void]$toInstall.Add($toDownload.Item($i)) }
+            }
+
+            if ($toInstall.Count -gt 0) {
+                $installer = $wuSession.CreateUpdateInstaller()
+                $installer.Updates = $toInstall
+                Write-Log ("Installing {0} update(s)..." -f $toInstall.Count)
+                $installResult = $installer.Install()
+                Write-Log ("Install result code: {0} (2 = succeeded, 3 = succeeded with errors)" -f $installResult.ResultCode)
+                if ($installResult.RebootRequired) { $rebootNeeded = $true }
+            }
+        }
+    }
+}
+catch {
+    Write-Log ("Windows Update step failed: {0}" -f $_.Exception.Message) 'Red'
+}
+
+# ------------------------------------------- step 2: Store apps (winget) --
+Write-Section 'Step 2 of 4: Microsoft Store and app updates (winget)'
+
+try {
+    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        Write-Log 'winget not found. Install "App Installer" from the Microsoft Store, then re-run.' 'Yellow'
+    }
+    elseif ($ReportOnly) {
+        Write-Log 'Apps with updates available:'
+        winget upgrade --accept-source-agreements | Tee-Object -FilePath $LogFile -Append
+    }
+    else {
+        Write-Log 'Upgrading all apps (this includes the Xbox app, Game Bar and Armoury Crate)...'
+        winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements |
+            Tee-Object -FilePath $LogFile -Append
+        Write-Log 'winget upgrade finished.'
+    }
+}
+catch {
+    Write-Log ("winget step failed: {0}" -f $_.Exception.Message) 'Red'
+}
+
+# ------------------------------------------- step 3: ASUS BIOS check ------
+Write-Section 'Step 3 of 4: ASUS BIOS check (official ASUS support page)'
+
+try {
+    $bios = Get-CimInstance Win32_BIOS
+    $installedRaw = [string]$bios.SMBIOSBIOSVersion
+    Write-Log ("Installed BIOS string: {0} (released {1})" -f $installedRaw, $bios.ReleaseDate)
+
+    $installedMatch = [regex]::Match($installedRaw, '(\d{3})')
+    $installedVer = if ($installedMatch.Success) { [int]$installedMatch.Groups[1].Value } else { 0 }
+
+    Write-Log "Checking $AsusBiosUrl ..."
+    $page = Invoke-WebRequest -Uri $AsusBiosUrl -UseBasicParsing -TimeoutSec 60
+    $html = $page.Content
+
+    $latestMatch = [regex]::Match($html, 'BIOS Update for Windows[\s\S]{0,600}?Version\s*(\d{3})')
+    if (-not $latestMatch.Success) {
+        Write-Log 'Could not read the latest BIOS version from the ASUS page (the page layout may have changed).' 'Yellow'
+        Write-Log 'Check manually: Armoury Crate SE > Settings > Update Center.' 'Yellow'
+    }
+    else {
+        $latestVer = [int]$latestMatch.Groups[1].Value
+        Write-Log ("Latest BIOS on ASUS site: {0}" -f $latestVer)
+
+        if ($installedVer -ge $latestVer) {
+            Write-Log 'BIOS is up to date.' 'Green'
+        }
+        else {
+            Write-Log ("A newer BIOS is available: installed {0}, latest {1}." -f $installedVer, $latestVer) 'Yellow'
+
+            $dlMatch = [regex]::Match($html, 'https://dlcdnets\.asus\.com/[^"''\s]+?\.zip')
+            if (-not $ReportOnly -and $dlMatch.Success) {
+                $zipPath = Join-Path $WorkFolder ("BIOS-{0}.zip" -f $latestVer)
+                Write-Log ("Downloading official package: {0}" -f $dlMatch.Value)
+                Invoke-WebRequest -Uri $dlMatch.Value -OutFile $zipPath -TimeoutSec 600
+                $extractTo = Join-Path $WorkFolder ("BIOS-{0}" -f $latestVer)
+                Expand-Archive -Path $zipPath -DestinationPath $extractTo -Force
+                $exe = Get-ChildItem -Path $extractTo -Recurse -Filter *.exe | Select-Object -First 1
+
+                if (-not $exe) {
+                    Write-Log "Downloaded, but no installer .exe was found inside. Files are in $extractTo" 'Yellow'
+                }
+                else {
+                    # Safety gate: firmware only on AC power.
+                    $battery = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
+                    $onAc = $battery -and ($battery.BatteryStatus -eq 2)
+                    if (-not $onAc) {
+                        Write-Log 'NOT running the BIOS update: the Ally is not plugged into AC power.' 'Red'
+                        Write-Log ("Plug in, then run the installer yourself: {0}" -f $exe.FullName) 'Yellow'
+                    }
+                    else {
+                        $go = $AutoFirmware
+                        if (-not $go) {
+                            $answer = Read-Host "Run the BIOS installer now ($($exe.Name))? Type Y to continue"
+                            $go = ($answer -eq 'Y' -or $answer -eq 'y')
+                        }
+                        if ($go) {
+                            Write-Log ("Running BIOS installer: {0}" -f $exe.FullName)
+                            Start-Process -FilePath $exe.FullName -Wait
+                            $rebootNeeded = $true
+                            Write-Log 'BIOS installer finished.'
+                        }
+                        else {
+                            Write-Log ("Skipped. You can run it later from: {0}" -f $exe.FullName) 'Yellow'
+                        }
+                    }
+                }
+            }
+            elseif (-not $ReportOnly) {
+                Write-Log 'Could not find a direct download link on the page. Get it from Armoury Crate SE > Settings > Update Center, or the ASUS page above.' 'Yellow'
+            }
+        }
+    }
+}
+catch {
+    Write-Log ("ASUS BIOS check failed: {0}" -f $_.Exception.Message) 'Red'
+}
+
+# ------------------------------------------- step 4: Armoury Crate --------
+Write-Section 'Step 4 of 4: Armoury Crate SE (the last place to check)'
+
+try {
+    $acApp = Get-StartApps | Where-Object { $_.Name -match 'Armoury Crate' } | Select-Object -First 1
+    if ($ReportOnly) {
+        Write-Log 'Report only: not opening Armoury Crate. Check Settings > Update Center there for anything left (for example MCU firmware).'
+    }
+    elseif ($acApp) {
+        Write-Log 'Opening Armoury Crate SE. Check Settings > Update Center for anything left (for example MCU firmware), and turn on "Automatic Essential Update" while you are there so this step mostly does itself in future.'
+        Start-Process "shell:AppsFolder\$($acApp.AppID)"
+    }
+    else {
+        Write-Log 'Armoury Crate SE was not found in the Start apps list. Open it from the Command Center button instead.' 'Yellow'
+    }
+}
+catch {
+    Write-Log ("Could not open Armoury Crate SE: {0}" -f $_.Exception.Message) 'Yellow'
+}
+
+# ------------------------------------------------------------- summary ------
+Write-Section 'Summary'
+Write-Log "Done. Log saved to $LogFile"
+if ($rebootNeeded) {
+    Write-Log 'A restart is needed to finish installing updates.' 'Yellow'
+    if (-not $ReportOnly) {
+        $answer = Read-Host 'Restart now? Type Y to restart'
+        if ($answer -eq 'Y' -or $answer -eq 'y') {
+            Restart-Computer
+        }
+    }
+}
+else {
+    Write-Log 'No restart is pending.' 'Green'
+}
