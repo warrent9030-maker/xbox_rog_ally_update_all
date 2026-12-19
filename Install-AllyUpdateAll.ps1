@@ -30,6 +30,15 @@ New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 Copy-Item -Path $source -Destination $target -Force
 Write-Host "Copied the updater to $target"
 
+# Copy the icon too, when it sits next to this installer.
+$iconSource = Join-Path $PSScriptRoot 'icon.ico'
+$iconTarget = Join-Path $installDir 'icon.ico'
+$hasIcon = Test-Path $iconSource
+if ($hasIcon) {
+    Copy-Item -Path $iconSource -Destination $iconTarget -Force
+    Write-Host "Copied the icon to $iconTarget"
+}
+
 $programsDir = [Environment]::GetFolderPath('Programs')
 $shortcutPath = Join-Path $programsDir 'Ally Update All.lnk'
 
@@ -38,7 +47,12 @@ $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$target`""
 $shortcut.WorkingDirectory = $installDir
-$shortcut.IconLocation = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe,0"
+if ($hasIcon) {
+    $shortcut.IconLocation = "$iconTarget,0"
+}
+else {
+    $shortcut.IconLocation = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe,0"
+}
 $shortcut.Description = 'Update everything on the ROG Xbox Ally: Windows Update, Store apps and ASUS BIOS check.'
 $shortcut.Save()
 
