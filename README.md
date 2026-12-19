@@ -39,7 +39,12 @@ Windows admin prompt on launch, which needs a tap.
 
 ## How to run
 
-First run, look before you leap:
+The **first run is always report only**: the script lists what would be
+updated and changes nothing, then drops a marker file so every run after
+that does the full update. Use `-ForceFull` if you ever want to skip the
+safety run.
+
+To look without updating at any time:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\AllyUpdateAll.ps1 -ReportOnly

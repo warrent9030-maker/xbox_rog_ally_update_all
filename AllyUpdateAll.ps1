@@ -26,6 +26,11 @@
 
 .PARAMETER ReportOnly
     Only report what would be updated. Downloads and installs nothing.
+    The very first run is always report only (a marker file in the log folder
+    records that it has happened); use -ForceFull to skip that safety run.
+
+.PARAMETER ForceFull
+    Skip the automatic report-only first run and update everything now.
 
 .PARAMETER AutoFirmware
     Skip the confirmation prompt before running a downloaded ASUS BIOS package.
@@ -42,7 +47,8 @@
 [CmdletBinding()]
 param(
     [switch]$ReportOnly,
-    [switch]$AutoFirmware
+    [switch]$AutoFirmware,
+    [switch]$ForceFull
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,6 +66,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
     if ($ReportOnly)   { $argList += '-ReportOnly' }
     if ($AutoFirmware) { $argList += '-AutoFirmware' }
+    if ($ForceFull)    { $argList += '-ForceFull' }
     Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     exit
 }
@@ -85,7 +92,18 @@ $rebootNeeded = $false
 
 Write-Section "AllyUpdateAll - $ModelName"
 Write-Log "Log file: $LogFile"
-if ($ReportOnly) { Write-Log 'REPORT ONLY mode: nothing will be downloaded or installed.' 'Yellow' }
+
+# First ever run is report only, so you can see what it finds before it
+# changes anything. The marker file lives with the logs.
+$firstRunMarker = Join-Path $WorkFolder '.first-run-done'
+$forcedReport = $false
+if (-not $ForceFull -and -not $ReportOnly -and -not (Test-Path $firstRunMarker)) {
+    $ReportOnly = $true
+    $forcedReport = $true
+    Write-Log 'This is the first run, so it is REPORT ONLY: nothing will be downloaded or installed.' 'Yellow'
+    Write-Log 'Run it again afterwards for the real update run (or use -ForceFull to skip this safety run).' 'Yellow'
+}
+if ($ReportOnly -and -not $forcedReport) { Write-Log 'REPORT ONLY mode: nothing will be downloaded or installed.' 'Yellow' }
 
 # ------------------------------------------- step 1: Windows Update -------
 Write-Section 'Step 1 of 4: Windows Update (OS, drivers, firmware offered by Windows)'
@@ -263,6 +281,10 @@ catch {
 # ------------------------------------------------------------- summary ------
 Write-Section 'Summary'
 Write-Log "Done. Log saved to $LogFile"
+if ($forcedReport) {
+    New-Item -ItemType File -Force -Path $firstRunMarker | Out-Null
+    Write-Log 'First run complete. The next run will do the full update.' 'Green'
+}
 if ($rebootNeeded) {
     Write-Log 'A restart is needed to finish installing updates.' 'Yellow'
     if (-not $ReportOnly) {
