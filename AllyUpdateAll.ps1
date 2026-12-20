@@ -64,7 +64,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ------------------------------------------------------------- version ------
-$ScriptVersion = '1.3.1'
+$ScriptVersion = '1.3.2'
 $UpdateBaseUrl = 'https://raw.githubusercontent.com/warrent9030-maker/xbox_rog_ally_update_all/main'
 $UpdateFiles   = @('AllyUpdateAll.ps1', 'AllyUpdateAll-Gui.ps1', 'Install-AllyUpdateAll.ps1')
 
@@ -198,8 +198,23 @@ function Install-OneWuUpdate {
 }
 
 $rebootNeeded = $false
+$rebootPreExisting = $false
 $failCount = 0
 $wuSearchOk = $false
+
+# A restart can already be pending before this run installs anything,
+# left over from updates Windows or another installer applied earlier.
+# Windows records that in two servicing registry keys; reading them is
+# all this does. The check runs now, before this run changes anything,
+# so the end of the run can tell "this run needs a restart" apart from
+# "a restart was already owed". The PendingFileRenameOperations value is
+# deliberately not used: too many unrelated installers set it, so it
+# cries wolf.
+try {
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $rebootPreExisting = $true }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $rebootPreExisting = $true }
+}
+catch { $rebootPreExisting = $false }
 
 Write-Section "AllyUpdateAll - $ModelName"
 Write-Log "Log file: $LogFile"
@@ -215,6 +230,7 @@ if (-not $ForceFull -and -not $ReportOnly -and -not (Test-Path $firstRunMarker))
     Write-Log 'Run it again afterwards for the real update run (or use -ForceFull to skip this safety run).' 'Yellow'
 }
 if ($ReportOnly -and -not $forcedReport) { Write-Log 'REPORT ONLY mode: nothing will be downloaded or installed.' 'Yellow' }
+if ($rebootPreExisting) { Write-Log 'A restart was already pending before this run started (left over from earlier updates).' 'Yellow' }
 
 # ------------------------------------------------- self-update from GitHub -
 # Report-only runs skip self-update entirely: "changes nothing" means nothing.
@@ -580,6 +596,9 @@ if ($rebootNeeded) {
             Restart-Computer
         }
     }
+}
+elseif ($rebootPreExisting) {
+    Write-Log 'A restart was already pending before this run. Restart the Ally when you are ready to clear it.' 'Yellow'
 }
 else {
     Write-Log 'No restart is pending.' 'Green'

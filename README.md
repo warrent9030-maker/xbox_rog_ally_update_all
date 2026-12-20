@@ -25,7 +25,14 @@ a plain state per step, a progress bar and a plain-English status and
 summary, so a run can be followed at a glance. During the Windows Update
 step the row shows which update is installing ("Installing 2 of 4: ...")
 and the status line keeps moving while a download or install is under
-way. The updater's full output
+way. If a finished run leaves a restart owed, the window offers a
+**Restart now** button: it asks once, then restarts after a 30-second
+countdown that `shutdown /a` can cancel. That covers restarts the run's
+own updates need, and restarts that were already pending before the
+run started (the script checks the Windows servicing keys for that
+before it changes anything). A **Check only** run only ever offers the
+button for the already-pending kind, never for updates it did not
+install. The updater's full output
 still streams into a log pane behind a **Show details** button for when
 the details matter. The installer points the app shortcut at the window,
 so launching **Ally Update All** opens the GUI, not a console.
@@ -113,4 +120,5 @@ is still required. Not recommended.
   the real thing from the second run on.
 - From the GUI the script runs non-interactively: it never stops at a typed
   prompt. A downloaded BIOS installer is left for you to run deliberately
-  (plugged in), and a needed restart is logged, not forced.
+  (plugged in), and a needed restart is offered as a button in the window,
+  never done automatically.

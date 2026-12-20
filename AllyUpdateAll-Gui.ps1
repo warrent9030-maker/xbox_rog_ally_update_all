@@ -14,6 +14,13 @@
     line. The updater's raw output still streams into a log pane, hidden
     behind a "Show details" button, for when the details matter.
 
+    When a finished run leaves a restart owed - because its own updates
+    need one, or because one was already pending before the run started -
+    the end screen offers a "Restart now" button: one confirmation, then
+    a 30-second countdown that shutdown /a can cancel. A check-only run
+    only ever offers it for a restart that was already pending; it
+    installed nothing, so it never asks to restart for its own work.
+
     The step states come from reading the updater's own log lines as they
     stream in; the mapping lives in Get-LogLineInfo below and changes
     nothing about how the updater itself runs.
@@ -77,7 +84,7 @@ function Get-LogLineInfo {
     #   Activity - plain-English "what is happening now" (Start, Activity)
     #   Attention- plain-English problem for the end-of-run summary
     #   Flag     - run-wide flag name (Kind Flag): ReportOnly, FirstRun,
-    #              Reboot, Summary, Problems, EngineDone
+    #              Reboot, RebootPreExisting, Summary, Problems, EngineDone
     #   SetFlag  - side flag any kind can carry: BiosNewer (FlagText is
     #              the version), BiosSkippedGui, BiosNoAc, BiosRan
     param([string]$Line)
@@ -147,6 +154,9 @@ function Get-LogLineInfo {
     }
     if ($s -match '^A restart is needed to finish installing updates') {
         $info.Kind = 'Flag'; $info.Flag = 'Reboot'; return $info
+    }
+    if ($s -match '^A restart was already pending before this run') {
+        $info.Kind = 'Flag'; $info.Flag = 'RebootPreExisting'; return $info
     }
     if ($s -match '^Done\. Log saved to') {
         $info.Kind = 'Flag'; $info.Flag = 'EngineDone'; return $info
@@ -361,7 +371,12 @@ function Get-LogLineInfo {
 
 function Get-FinalSummary {
     # Builds the end-of-run headline and the plain-English lines under it
-    # from everything the run reported.
+    # from everything the run reported, and says whether the end screen
+    # should offer the Restart now button (ShowRestart). The button is
+    # offered when this run's own updates need a restart (full runs only:
+    # a check-only run installed nothing, so it is never offered for
+    # that), or when a restart was already pending before the run
+    # started, on any kind of run.
     param(
         [object]$ExitCode,
         [string[]]$AttentionItems,
@@ -369,6 +384,7 @@ function Get-FinalSummary {
         [bool]$ReportOnly,
         [bool]$FirstRun,
         [bool]$RebootNeeded,
+        [bool]$RebootPreExisting,
         [string]$BiosNewer,
         [string]$BiosOutcome
     )
@@ -387,8 +403,11 @@ function Get-FinalSummary {
             $lines += "A newer BIOS ($BiosNewer) is available. A full update run will offer to install it."
         }
     }
-    if ($RebootNeeded) {
+    if ($RebootNeeded -and -not $ReportOnly) {
         $lines += 'Restart the Ally to finish installing the updates.'
+    }
+    elseif ($RebootPreExisting) {
+        $lines += 'A restart was already pending before this run, left over from earlier updates. Restart the Ally to clear it.'
     }
     if ($FirstRun) {
         $lines += 'That was the safety first run, so it only checked. Next time, Update everything will install for real.'
@@ -416,7 +435,8 @@ function Get-FinalSummary {
         $headline = 'All done.'
     }
 
-    return [pscustomobject]@{ Headline = $headline; Lines = @($lines) }
+    $showRestart = ($RebootNeeded -and -not $ReportOnly) -or $RebootPreExisting
+    return [pscustomobject]@{ Headline = $headline; Lines = @($lines); ShowRestart = $showRestart }
 }
 
 # ---------------------------------------------------------------- form ------
@@ -524,6 +544,15 @@ $btnDetails.Size = New-Object System.Drawing.Size(150, 32)
 $btnDetails.Location = New-Object System.Drawing.Point(16, 434)
 $form.Controls.Add($btnDetails)
 
+# Only ever visible on the end screen, and only when the finished run
+# left a restart owed (Finish-Run decides, from Get-FinalSummary).
+$btnRestart = New-Object System.Windows.Forms.Button
+$btnRestart.Text = 'Restart now'
+$btnRestart.Size = New-Object System.Drawing.Size(170, 32)
+$btnRestart.Location = New-Object System.Drawing.Point(182, 434)
+$btnRestart.Visible = $false
+$form.Controls.Add($btnRestart)
+
 $logBox = New-Object System.Windows.Forms.TextBox
 $logBox.Multiline = $true
 $logBox.ReadOnly = $true
@@ -553,6 +582,7 @@ $script:runReportOnly = $false
 $script:engineReportOnly = $false
 $script:firstRun = $false
 $script:rebootNeeded = $false
+$script:rebootPreExisting = $false
 $script:summarySeen = $false
 $script:biosNewer = ''
 $script:biosOutcome = 'None'
@@ -700,6 +730,7 @@ function Apply-LogInfo {
                 'ReportOnly' { $script:engineReportOnly = $true }
                 'FirstRun'   { $script:engineReportOnly = $true; $script:firstRun = $true }
                 'Reboot'     { $script:rebootNeeded = $true }
+                'RebootPreExisting' { $script:rebootPreExisting = $true }
                 'Summary'    { $script:summarySeen = $true; Complete-RunningStep }
             }
         }
@@ -715,7 +746,9 @@ function Reset-RunState {
     $script:engineReportOnly = $false
     $script:firstRun = $false
     $script:rebootNeeded = $false
+    $script:rebootPreExisting = $false
     $script:summarySeen = $false
+    $btnRestart.Visible = $false
     $script:biosNewer = ''
     $script:biosOutcome = 'None'
     $script:outBuffer = ''
@@ -749,9 +782,12 @@ function Finish-Run {
     $summary = Get-FinalSummary -ExitCode $ExitCode `
         -AttentionItems @($script:attentionItems) -ProblemCount $script:problemCount `
         -ReportOnly $reportOnly -FirstRun $script:firstRun `
-        -RebootNeeded $script:rebootNeeded -BiosNewer $script:biosNewer `
+        -RebootNeeded $script:rebootNeeded -RebootPreExisting $script:rebootPreExisting `
+        -BiosNewer $script:biosNewer `
         -BiosOutcome $script:biosOutcome
     $status.Text = $summary.Headline
+    $btnRestart.Visible = [bool]$summary.ShowRestart
+    $btnRestart.Enabled = $true
     if ($summary.Lines.Count -gt 0) {
         $summaryLabel.Text = ($summary.Lines | ForEach-Object { '- ' + $_ }) -join "`r`n"
     }
@@ -888,6 +924,39 @@ function Start-AllyRun {
 
 $btnCheck.Add_Click({ Start-AllyRun -ExtraArgs @('-ReportOnly') -StatusText 'Checking...' })
 $btnUpdate.Add_Click({ Start-AllyRun -ExtraArgs @() -StatusText 'Updating...' })
+
+# One-shot timer that closes the window a few seconds after a restart
+# has been set going, so the "how to cancel" note in the status line
+# gets a moment on screen first. By then the countdown belongs to
+# Windows (shutdown.exe), not to this window, so closing changes
+# nothing about the restart itself.
+$closeTimer = New-Object System.Windows.Forms.Timer
+$closeTimer.Interval = 5000
+$closeTimer.Add_Tick({
+    $closeTimer.Stop()
+    $form.Close()
+})
+
+$btnRestart.Add_Click({
+    $choice = [System.Windows.Forms.MessageBox]::Show(
+        'Restart the Ally now? Anything unsaved in other apps will be lost.',
+        'Ally Update All', 'YesNo', 'Warning')
+    if ($choice -ne 'Yes') { return }
+    $btnRestart.Enabled = $false
+    $btnCheck.Enabled = $false
+    $btnUpdate.Enabled = $false
+    $status.Text = 'Restarting in 30 seconds. To cancel, run shutdown /a in Command Prompt.'
+    $form.Refresh()
+    & shutdown.exe /r /t 30 /c 'AllyUpdateAll is restarting the Ally to finish updates. To cancel, run: shutdown /a' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $status.Text = 'The restart could not be started. Restart from the Start menu instead.'
+        $btnRestart.Enabled = $true
+        $btnCheck.Enabled = $true
+        $btnUpdate.Enabled = $true
+        return
+    }
+    $closeTimer.Start()
+})
 
 $btnDetails.Add_Click({
     if ($script:detailsShown) {
