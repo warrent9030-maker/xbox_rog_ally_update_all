@@ -8,8 +8,8 @@ three:
    Windows offers, installed through the Windows Update Agent API.
 2. **Microsoft Store apps** - via `winget upgrade --all`, which covers the
    Xbox app, Game Bar and Armoury Crate itself.
-3. **ASUS BIOS** - the script reads the installed BIOS version, checks the
-   official ASUS support page for this model, and downloads the official
+3. **ASUS BIOS** - the script reads the installed BIOS version, asks ASUS's
+   support service for this model, and downloads the official
    "BIOS Update for Windows" package if a newer one exists.
 4. **Armoury Crate SE** - opened at the end for anything only it delivers
    (for example MCU firmware).
@@ -38,7 +38,8 @@ the version it has. Use `-SkipSelfUpdate` to turn the check off.
   exception is if you deliberately pass `-AutoFirmware` on the command line,
   and even that is refused when the script is running non-interactively (for
   example from the GUI). The downloaded package also has to mention this
-  model or the detected BIOS version before the script will touch it.
+  model or the detected BIOS version before the script will touch it, and
+  its SHA-256 has to match the value ASUS publishes for it.
 - Everything the ASUS step downloads comes from `dlcdnets.asus.com`, the
   official ASUS download host, linked from the model's own support page.
 - Every run writes a timestamped log to `Downloads\AllyUpdateAll\`.
@@ -85,10 +86,13 @@ is still required. Not recommended.
 ## Notes and limits
 
 - Built for the ROG Xbox Ally RC73YA. For another Ally model, change
-  `$AsusBiosUrl` (and `$ModelName`) near the top of the script.
-- If ASUS changes the layout of the support page, the BIOS version check
-  reports that it could not read the page and points you at Armoury Crate's
-  Update Center instead of guessing.
+  `$AsusBiosUrl`, the model IDs in `$AsusBiosApiUrl` (and `$ModelName`) near
+  the top of the script.
+- The BIOS check uses the same ASUS support API the support page loads its
+  BIOS list from (the page's HTML no longer contains the list at all). If
+  ASUS changes that service, the check reports that it could not read the
+  latest version and points you at Armoury Crate's Update Center instead of
+  guessing.
 - MCU and other small firmware packages that ASUS only ships through Armoury
   Crate still need step 4. Tip: while you are in there, turn on
   **Automatic Essential Update** in Update Center so those mostly do

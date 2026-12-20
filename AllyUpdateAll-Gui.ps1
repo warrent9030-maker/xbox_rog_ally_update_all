@@ -135,11 +135,25 @@ $timer.Add_Tick({
         $timer.Stop()
         $btnCheck.Enabled = $true
         $btnUpdate.Enabled = $true
-        if ($script:proc.ExitCode -eq 0) {
+        # A process object from Start-Process -PassThru can report
+        # HasExited before its ExitCode is readable (it comes back $null,
+        # which used to print as a blank code). WaitForExit latches the
+        # final state, so the code is there when we read it; if it still
+        # is not, say so instead of showing a blank.
+        $exitCode = $null
+        try {
+            $script:proc.WaitForExit()
+            $exitCode = $script:proc.ExitCode
+        }
+        catch { $exitCode = $null }
+        if ($null -eq $exitCode) {
+            $status.Text = 'Finished (the exit code could not be read). See the log.'
+        }
+        elseif ($exitCode -eq 0) {
             $status.Text = 'Finished.'
         }
         else {
-            $status.Text = "Finished with errors (exit code $($script:proc.ExitCode)). See the log."
+            $status.Text = "Finished with errors (exit code $exitCode). See the log."
         }
         $script:proc = $null
     }

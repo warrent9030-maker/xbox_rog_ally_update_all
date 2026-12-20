@@ -13,8 +13,8 @@
       2. Store and app updates - runs winget upgrade --all, which covers the
          Microsoft Store apps (Xbox app, Game Bar, Armoury Crate itself) plus
          any other winget-managed apps.
-      3. ASUS BIOS check - reads the installed BIOS version, checks the ASUS
-         support page for this model, and if a newer BIOS exists, downloads the
+      3. ASUS BIOS check - reads the installed BIOS version, checks ASUS's
+         support service for this model, and if a newer BIOS exists, downloads the
          official "BIOS Update for Windows" package. It will NOT run a BIOS
          update silently: it asks first, and refuses unless the Ally is plugged
          into AC power.
@@ -62,13 +62,20 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ------------------------------------------------------------- version ------
-$ScriptVersion = '1.2.3'
+$ScriptVersion = '1.2.4'
 $UpdateBaseUrl = 'https://raw.githubusercontent.com/warrent9030-maker/xbox_rog_ally_update_all/main'
 $UpdateFiles   = @('AllyUpdateAll.ps1', 'AllyUpdateAll-Gui.ps1', 'Install-AllyUpdateAll.ps1')
 
 # ---------------------------------------------------------------- config ----
 $ModelName   = 'ROG Xbox Ally (RC73YA)'
 $AsusBiosUrl = 'https://rog.asus.com/gaming-handhelds/rog-ally/rog-xbox-ally-2025/helpdesk_bios/'
+# The support page is a script-driven app: its BIOS list is not in the page
+# HTML, it is loaded from ASUS's support API below (the same call the page
+# itself makes). The numbers in the API address are this model's entries in
+# that API, read from the support page's own data; if you adapt this script
+# for another Ally, change them together with the two lines above.
+$AsusBiosApiUrl   = 'https://rog.asus.com/support/webapi/ProductV2/GetPDBIOS?website=global&model=ROG-XBOX-Ally-2025&pdid=34099&m1id=32331&cpu=&LevelTagId=239545'
+$AsusDownloadHost = 'https://dlcdnets.asus.com'
 $WorkFolder  = Join-Path $env:USERPROFILE 'Downloads\AllyUpdateAll'
 $LogFile     = Join-Path $WorkFolder ("AllyUpdateAll-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 
@@ -289,7 +296,7 @@ catch {
 }
 
 # ------------------------------------------- step 3: ASUS BIOS check ------
-Write-Section 'Step 3 of 4: ASUS BIOS check (official ASUS support page)'
+Write-Section 'Step 3 of 4: ASUS BIOS check (official ASUS support service)'
 
 try {
     $bios = Get-CimInstance Win32_BIOS
@@ -299,17 +306,33 @@ try {
     $installedMatch = [regex]::Match($installedRaw, '(\d{3})')
     $installedVer = if ($installedMatch.Success) { [int]$installedMatch.Groups[1].Value } else { 0 }
 
-    Write-Log "Checking $AsusBiosUrl ..."
-    $page = Invoke-WebRequest -Uri $AsusBiosUrl -UseBasicParsing -TimeoutSec 60
-    $html = $page.Content
+    Write-Log 'Asking the ASUS support service for the latest BIOS...'
+    Write-Log "Support page for this model: $AsusBiosUrl"
 
-    $latestMatch = [regex]::Match($html, 'BIOS Update for Windows[\s\S]{0,600}?Version\s*(\d{3})')
-    if (-not $latestMatch.Success) {
-        Write-Log 'Could not read the latest BIOS version from the ASUS page (the page layout may have changed).' 'Yellow'
+    # The support page is a script-driven app: its BIOS list is not in the
+    # page HTML any more, the page loads it from ASUS's support API. Ask
+    # the same API and pick the newest "BIOS Update for Windows" package
+    # from the reply (the list also holds EZ Flash zips and other firmware,
+    # which are not this).
+    $apiReply = Invoke-RestMethod -Uri $AsusBiosApiUrl -TimeoutSec 60 -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+    $biosFiles = @()
+    if ($apiReply -and $apiReply.Result -and $apiReply.Result.Obj) {
+        foreach ($group in @($apiReply.Result.Obj)) {
+            foreach ($file in @($group.Files)) {
+                if ($file.Title -eq 'BIOS Update for Windows' -and $file.Version -match '^\d+$') {
+                    $biosFiles += $file
+                }
+            }
+        }
+    }
+    $latestFile = $biosFiles | Sort-Object { [int]$_.Version } -Descending | Select-Object -First 1
+
+    if (-not $latestFile) {
+        Write-Log 'Could not read the latest BIOS version from the ASUS support service.' 'Yellow'
         Write-Log 'Check manually: Armoury Crate SE > Settings > Update Center.' 'Yellow'
     }
     else {
-        $latestVer = [int]$latestMatch.Groups[1].Value
+        $latestVer = [int]$latestFile.Version
         Write-Log ("Latest BIOS on ASUS site: {0}" -f $latestVer)
 
         if ($installedVer -ge $latestVer) {
@@ -318,30 +341,41 @@ try {
         else {
             Write-Log ("A newer BIOS is available: installed {0}, latest {1}." -f $installedVer, $latestVer) 'Yellow'
 
-            $dlCandidates = [regex]::Matches($html, 'https://dlcdnets\.asus\.com/[^"''\s]+?\.zip')
-            $dlMatch = $dlCandidates | Where-Object { $_.Value -match 'BIOS' } | Select-Object -First 1
-            if (-not $dlMatch -and $dlCandidates.Count -gt 0) { $dlMatch = $dlCandidates[0] }
-            # The download has to be for this model and, ideally, this
-            # version. A page-layout change must not pair the announced
-            # version with some other package.
-            if ($dlMatch -and $dlMatch.Value -notmatch 'RC73YA' -and $dlMatch.Value -notmatch [string]$latestVer) {
-                Write-Log ("The download link found ({0}) does not mention this model or BIOS {1}, so it will not be downloaded automatically." -f $dlMatch.Value, $latestVer) 'Yellow'
-                $dlMatch = $null
+            $dlUrl = $null
+            if ($latestFile.DownloadUrl -and $latestFile.DownloadUrl.Global) {
+                $dlUrl = $AsusDownloadHost + $latestFile.DownloadUrl.Global
             }
-            if (-not $ReportOnly -and $dlMatch -and $dlMatch.Success) {
-                $zipPath = Join-Path $WorkFolder ("BIOS-{0}.zip" -f $latestVer)
-                Write-Log ("Downloading official package: {0}" -f $dlMatch.Value)
-                Invoke-WebRequest -Uri $dlMatch.Value -OutFile $zipPath -TimeoutSec 600
-                $extractTo = Join-Path $WorkFolder ("BIOS-{0}" -f $latestVer)
-                Expand-Archive -Path $zipPath -DestinationPath $extractTo -Force
-                $allExes = Get-ChildItem -Path $extractTo -Recurse -Filter *.exe
-                $exe = $allExes | Where-Object { $_.Name -match 'BIOS|RC73YA' } | Select-Object -First 1
-                if (-not $exe) { $exe = $allExes | Select-Object -First 1 }
+            # The download has to be for this model and, ideally, this
+            # version. An unexpected API reply must not pair the announced
+            # version with some other model's package.
+            if ($dlUrl -and $dlUrl -notmatch 'RC73YA' -and $dlUrl -notmatch [string]$latestVer) {
+                Write-Log ("The download link found ({0}) does not mention this model or BIOS {1}, so it will not be downloaded automatically." -f $dlUrl, $latestVer) 'Yellow'
+                $dlUrl = $null
+            }
+            if (-not $ReportOnly -and $dlUrl) {
+                # The Windows package is a single self-contained installer
+                # .exe now, not a zip that needs extracting.
+                $exePath = Join-Path $WorkFolder ([IO.Path]::GetFileName($dlUrl))
+                Write-Log ("Downloading official package: {0}" -f $dlUrl)
+                Invoke-WebRequest -Uri $dlUrl -OutFile $exePath -TimeoutSec 600
 
-                if (-not $exe) {
-                    Write-Log "Downloaded, but no installer .exe was found inside. Files are in $extractTo" 'Yellow'
+                # ASUS publishes a SHA-256 for the package in the same API
+                # reply. If the download does not match it, do not run it.
+                $hashOk = $true
+                if ($latestFile.sha256) {
+                    $actualHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash
+                    if ($actualHash -ne $latestFile.sha256) {
+                        Write-Log ("The downloaded BIOS package failed its SHA-256 check (expected {0}, got {1}). It will not be run." -f $latestFile.sha256, $actualHash) 'Red'
+                        $hashOk = $false
+                        $failCount++
+                    }
+                }
+
+                if (-not $hashOk) {
+                    Write-Log ("The unverified package is at {0}. Download BIOS {1} yourself from the ASUS page above instead." -f $exePath, $latestVer) 'Yellow'
                 }
                 else {
+                    $exe = Get-Item $exePath
                     # Safety gate: firmware only on AC power.
                     # BatteryStatus 2 is only one AC state (3 = fully charged,
                     # 6-9 = charging variants), so ask Windows directly.
@@ -383,7 +417,7 @@ try {
                 }
             }
             elseif (-not $ReportOnly) {
-                Write-Log 'Could not find a direct download link on the page. Get it from Armoury Crate SE > Settings > Update Center, or the ASUS page above.' 'Yellow'
+                Write-Log 'Could not find a direct download link in the ASUS data. Get it from Armoury Crate SE > Settings > Update Center, or the ASUS page above.' 'Yellow'
             }
         }
     }
