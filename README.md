@@ -5,7 +5,11 @@ ASUS and Microsoft scatter its updates, because no existing tool covers all
 three:
 
 1. **Windows Update** - OS updates plus any driver and firmware updates
-   Windows offers, installed through the Windows Update Agent API.
+   Windows offers, installed through the Windows Update Agent API. Updates
+   install one at a time with a log line before and after each, and the
+   download and install waits report progress every couple of minutes, so
+   a long step never sits silent looking hung. App updates stream through
+   line by line as winget produces them, for the same reason.
 2. **Microsoft Store apps** - via `winget upgrade --all`, which covers the
    Xbox app, Game Bar and Armoury Crate itself.
 3. **ASUS BIOS** - the script reads the installed BIOS version, asks ASUS's
@@ -18,7 +22,10 @@ It comes with a simple window (`AllyUpdateAll-Gui.ps1`): two big buttons,
 **Check only** and **Update everything**, a step list (self-update check,
 Windows Update, Microsoft Store apps, ASUS BIOS check, Armoury Crate) with
 a plain state per step, a progress bar and a plain-English status and
-summary, so a run can be followed at a glance. The updater's full output
+summary, so a run can be followed at a glance. During the Windows Update
+step the row shows which update is installing ("Installing 2 of 4: ...")
+and the status line keeps moving while a download or install is under
+way. The updater's full output
 still streams into a log pane behind a **Show details** button for when
 the details matter. The installer points the app shortcut at the window,
 so launching **Ally Update All** opens the GUI, not a console.

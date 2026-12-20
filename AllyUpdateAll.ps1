@@ -10,6 +10,8 @@
     What it does, in order:
       1. Windows Update - searches, downloads and installs everything pending,
          including optional driver and firmware updates offered by Windows.
+         Updates install one at a time, and the download and install waits
+         log progress lines as they go, so a long step never looks hung.
       2. Store and app updates - runs winget upgrade --all, which covers the
          Microsoft Store apps (Xbox app, Game Bar, Armoury Crate itself) plus
          any other winget-managed apps.
@@ -62,7 +64,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ------------------------------------------------------------- version ------
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.3.1'
 $UpdateBaseUrl = 'https://raw.githubusercontent.com/warrent9030-maker/xbox_rog_ally_update_all/main'
 $UpdateFiles   = @('AllyUpdateAll.ps1', 'AllyUpdateAll-Gui.ps1', 'Install-AllyUpdateAll.ps1')
 
@@ -109,6 +111,90 @@ function Write-Section {
     Write-Log ('=' * 70) 'Cyan'
     Write-Log $Title 'Cyan'
     Write-Log ('=' * 70) 'Cyan'
+}
+
+# ------------------------------------- Windows Update async helpers -------
+# The synchronous WU calls (Download(), Install()) can block for many
+# minutes without producing a single log line, which looks exactly like a
+# hang. The helpers below start the same operations through the WU Agent's
+# Begin* calls instead: those return straight away with a job object, so
+# this thread can poll the job and log a "Still ..." line every couple of
+# minutes while the work goes on in the background. Because the lines are
+# still written by this thread through Write-Log, log lines can never
+# interleave. If a Begin* call is refused for any reason, the helper falls
+# back to the synchronous call, which behaves exactly as before.
+
+function Invoke-WuDownload {
+    # Downloads whatever is in the downloader's Updates collection.
+    param($Downloader)
+
+    $job = $null
+    try { $job = $Downloader.BeginDownload($null, $null, $null) } catch { $job = $null }
+    if (-not $job) {
+        try { $job = $Downloader.BeginDownload($null, $null) } catch { $job = $null }
+    }
+    if (-not $job) {
+        [void]$Downloader.Download()
+        return
+    }
+    try {
+        $started = Get-Date
+        $lastBeat = Get-Date
+        while (-not $job.IsCompleted) {
+            Start-Sleep -Seconds 10
+            if (((Get-Date) - $lastBeat).TotalSeconds -ge 120) {
+                $mins = [int]((Get-Date) - $started).TotalMinutes
+                $pct = -1
+                try { $pct = [int]$job.GetProgress().PercentComplete } catch { $pct = -1 }
+                if ($pct -ge 0) {
+                    Write-Log ("Still downloading... ({0} min elapsed, {1}% complete)" -f $mins, $pct)
+                }
+                else {
+                    Write-Log ("Still downloading... ({0} min elapsed)" -f $mins)
+                }
+                $lastBeat = Get-Date
+            }
+        }
+        # Finalise the job. Whether each update actually landed is checked
+        # by the caller through IsDownloaded, exactly as before, so a
+        # finalise hiccup here must not fail the step on its own.
+        try { [void]$job.GetResult() } catch { }
+    }
+    finally {
+        try { $job.CleanUp() } catch { }
+    }
+}
+
+function Install-OneWuUpdate {
+    # Installs whatever is in the installer's Updates collection (the
+    # caller puts exactly one update in it) and returns the result object,
+    # the same IInstallationResult the synchronous Install() returns.
+    param($Installer, [int]$Number, [int]$Total)
+
+    $job = $null
+    try { $job = $Installer.BeginInstall($null, $null, $null) } catch { $job = $null }
+    if (-not $job) {
+        try { $job = $Installer.BeginInstall($null, $null) } catch { $job = $null }
+    }
+    if (-not $job) {
+        return $Installer.Install()
+    }
+    try {
+        $started = Get-Date
+        $lastBeat = Get-Date
+        while (-not $job.IsCompleted) {
+            Start-Sleep -Seconds 10
+            if (((Get-Date) - $lastBeat).TotalSeconds -ge 120) {
+                $mins = [int]((Get-Date) - $started).TotalMinutes
+                Write-Log ("Still installing update {0} of {1}... ({2} min elapsed)" -f $Number, $Total, $mins)
+                $lastBeat = Get-Date
+            }
+        }
+        return $job.GetResult()
+    }
+    finally {
+        try { $job.CleanUp() } catch { }
+    }
 }
 
 $rebootNeeded = $false
@@ -236,7 +322,7 @@ try {
             $downloader = $wuSession.CreateUpdateDownloader()
             $downloader.Updates = $toDownload
             Write-Log 'Downloading...'
-            [void]$downloader.Download()
+            Invoke-WuDownload -Downloader $downloader
 
             $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
             for ($i = 0; $i -lt $toDownload.Count; $i++) {
@@ -244,13 +330,37 @@ try {
             }
 
             if ($toInstall.Count -gt 0) {
-                $installer = $wuSession.CreateUpdateInstaller()
-                $installer.Updates = $toInstall
                 Write-Log ("Installing {0} update(s)..." -f $toInstall.Count)
-                $installResult = $installer.Install()
-                Write-Log ("Install result code: {0} (2 = succeeded, 3 = succeeded with errors)" -f $installResult.ResultCode)
-                if ($installResult.ResultCode -ne 2 -and $installResult.ResultCode -ne 3) { $failCount++ }
-                if ($installResult.RebootRequired) { $rebootNeeded = $true }
+                # One update at a time, with a line before and after each,
+                # so a long batch reports as it goes instead of going
+                # silent until the whole lot returns. The per-update
+                # results are combined into one overall result code at
+                # the end, which feeds the failure count exactly as the
+                # single batch result used to.
+                $resultWords = @{
+                    0 = 'NotStarted'; 1 = 'InProgress'; 2 = 'Succeeded'
+                    3 = 'SucceededWithErrors'; 4 = 'Failed'; 5 = 'Aborted'
+                }
+                $overallCode = 2
+                for ($i = 0; $i -lt $toInstall.Count; $i++) {
+                    $u = $toInstall.Item($i)
+                    $num = $i + 1
+                    Write-Log ("Installing update {0} of {1}: {2}..." -f $num, $toInstall.Count, $u.Title)
+                    $single = New-Object -ComObject Microsoft.Update.UpdateColl
+                    [void]$single.Add($u)
+                    $installer = $wuSession.CreateUpdateInstaller()
+                    $installer.Updates = $single
+                    $oneResult = Install-OneWuUpdate -Installer $installer -Number $num -Total $toInstall.Count
+                    $code = [int]$oneResult.ResultCode
+                    $word = $resultWords[$code]
+                    if (-not $word) { $word = 'Unknown' }
+                    Write-Log ("Installed update {0} of {1} (result: {2})." -f $num, $toInstall.Count, $word)
+                    if ($code -ne 2 -and $code -ne 3) { $overallCode = 4 }
+                    elseif ($code -eq 3 -and $overallCode -eq 2) { $overallCode = 3 }
+                    if ($oneResult.RebootRequired) { $rebootNeeded = $true }
+                }
+                Write-Log ("Install result code: {0} (2 = succeeded, 3 = succeeded with errors)" -f $overallCode)
+                if ($overallCode -ne 2 -and $overallCode -ne 3) { $failCount++ }
             }
         }
     }
@@ -270,8 +380,10 @@ try {
     }
     elseif ($ReportOnly) {
         Write-Log 'Apps with updates available:'
-        $wingetOut = winget upgrade --accept-source-agreements --disable-interactivity
-        $wingetOut | ForEach-Object { Write-Log $_ }
+        # Streamed straight through the pipe (not captured into a variable
+        # first) so each line is logged as winget produces it, instead of
+        # everything arriving in one lump when winget exits.
+        winget upgrade --accept-source-agreements --disable-interactivity | ForEach-Object { Write-Log $_ }
         if ($LASTEXITCODE -ne 0) {
             Write-Log ("winget exited with code {0}." -f $LASTEXITCODE) 'Yellow'
             $failCount++
@@ -279,8 +391,9 @@ try {
     }
     else {
         Write-Log 'Upgrading all apps (this includes the Xbox app, Game Bar and Armoury Crate)...'
-        $wingetOut = winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements --disable-interactivity
-        $wingetOut | ForEach-Object { Write-Log $_ }
+        # Streamed line by line as above, so a long app update run reports
+        # as it goes rather than sitting silent until it finishes.
+        winget upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements --disable-interactivity | ForEach-Object { Write-Log $_ }
         if ($LASTEXITCODE -ne 0) {
             Write-Log ("winget upgrade finished with errors (exit code {0})." -f $LASTEXITCODE) 'Red'
             $failCount++

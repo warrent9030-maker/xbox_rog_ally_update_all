@@ -179,6 +179,39 @@ function Get-LogLineInfo {
         $info.Activity = "Installing $($Matches[1]) Windows updates..."
         return $info
     }
+    if ($s -match '^Still downloading\.\.\. \(\d+ min elapsed, (\d+)% complete\)') {
+        $info.Step = 1; $info.Kind = 'Activity'
+        $info.Activity = "Downloading Windows updates... $($Matches[1])%"
+        return $info
+    }
+    if ($s -match '^Still downloading') {
+        $info.Step = 1; $info.Kind = 'Activity'
+        $info.Activity = 'Downloading Windows updates...'
+        return $info
+    }
+    if ($s -match '^Installing update (\d+) of (\d+): (.+)\.\.\.$') {
+        $num = $Matches[1]; $total = $Matches[2]; $short = $Matches[3]
+        if ($short.Length -gt 44) { $short = $short.Substring(0, 44).TrimEnd() + '...' }
+        $info.Step = 1; $info.Kind = 'Activity'
+        $info.Detail = "Installing $num of $($total): $short"
+        $info.Activity = "Installing Windows update $num of $total..."
+        return $info
+    }
+    if ($s -match '^Still installing update (\d+) of (\d+)') {
+        $info.Step = 1; $info.Kind = 'Activity'
+        $info.Activity = "Still installing Windows update $($Matches[1]) of $($Matches[2])..."
+        return $info
+    }
+    if ($s -match '^Installed update (\d+) of (\d+) \(result: (\w+)\)') {
+        $info.Step = 1; $info.Kind = 'Note'
+        if ($Matches[3] -eq 'Failed' -or $Matches[3] -eq 'Aborted') {
+            $info.Detail = "Update $($Matches[1]) of $($Matches[2]) did not install"
+        }
+        else {
+            $info.Detail = "Installed $($Matches[1]) of $($Matches[2])"
+        }
+        return $info
+    }
     if ($s -match '^Install result code: (\d+)') {
         $code = [int]$Matches[1]
         $info.Step = 1
@@ -626,9 +659,12 @@ function Apply-LogInfo {
         }
         'Activity' {
             $n = $Info.Step
-            if ($n -ge 0 -and $script:stepState[$n] -eq 'Waiting') {
-                $script:stepState[$n] = 'Running'
-                $script:currentStep = $n
+            if ($n -ge 0) {
+                if ($script:stepState[$n] -eq 'Waiting') {
+                    $script:stepState[$n] = 'Running'
+                    $script:currentStep = $n
+                }
+                if ($Info.Detail) { $script:stepDetail[$n] = $Info.Detail }
                 Set-StepRow $n
             }
             if ($Info.Activity) { Set-RunStatus $Info.Activity }
