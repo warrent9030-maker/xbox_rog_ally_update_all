@@ -15,9 +15,13 @@ three:
    (for example MCU firmware).
 
 It comes with a simple window (`AllyUpdateAll-Gui.ps1`): two big buttons,
-**Check only** and **Update everything**, with the updater's output streaming
-into a log pane. The installer points the app shortcut at the window, so
-launching **Ally Update All** opens the GUI, not a console.
+**Check only** and **Update everything**, a step list (self-update check,
+Windows Update, Microsoft Store apps, ASUS BIOS check, Armoury Crate) with
+a plain state per step, a progress bar and a plain-English status and
+summary, so a run can be followed at a glance. The updater's full output
+still streams into a log pane behind a **Show details** button for when
+the details matter. The installer points the app shortcut at the window,
+so launching **Ally Update All** opens the GUI, not a console.
 
 ## Self-update
 
