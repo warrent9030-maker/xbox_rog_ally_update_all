@@ -1,0 +1,11 @@
+{
+  "version": "1.3.3",
+  "files": {
+    "AllyUpdateAll.ps1": {
+      "sha256": "B3B236F7088C59783552FD72967A56E0D657464733EC5AB6BE3F24DE9FE5D6E9"
+    },
+    "AllyUpdateAll-Gui.ps1": {
+      "sha256": "7C5EF201F19F4D6D7EF89F0E98DBDE1D1337E375159EBD3DD72C7327D58E4438"
+    }
+  }
+}

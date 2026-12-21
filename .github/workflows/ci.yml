@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify PowerShell syntax and version manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = Get-ChildItem -Path . -Filter '*.ps1' -Recurse
+          foreach ($s in $scripts) {
+              $tokens = $null
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($s.FullName, [ref]$tokens, [ref]$errors)
+              if ($errors.Count -gt 0) {
+                  $errors | ForEach-Object { Write-Error "$($s.FullName):$($_.Extent.StartLineNumber): $($_.Message)" }
+                  exit 1
+              }
+              $bytes = [System.IO.File]::ReadAllBytes($s.FullName)
+              if ($bytes | Where-Object { $_ -ge 128 }) {
+                  Write-Error "$($s.FullName) contains non-ASCII bytes."
+                  exit 1
+              }
+          }
+
+          $ver = (Get-Content version.txt -Raw).Trim()
+          $manifest = Get-Content update-manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $ver) {
+              throw "update-manifest.json version ($($manifest.version)) != version.txt ($ver)"
+          }
+          foreach ($name in @('AllyUpdateAll.ps1', 'AllyUpdateAll-Gui.ps1')) {
+              $expected = [string]$manifest.files.$name.sha256
+              $actual = (Get-FileHash $name -Algorithm SHA256).Hash
+              if ($actual -ne $expected) {
+                  throw "SHA-256 mismatch for $name in update-manifest.json (expected $expected, got $actual)"
+              }
+          }
+
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+              Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          }
+          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error
+          if ($results) {
+              $results | Format-Table -AutoSize
+              exit 1
+          }
+
+      - name: Run Pester tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Module -ListAvailable Pester | Where-Object Version -ge '5.0.0')) {
+              Install-Module Pester -MinimumVersion 5.0.0 -Force -Scope CurrentUser -SkipPublisherCheck
+          }
+          $config = New-PesterConfiguration
+          $config.Run.Path = './tests'
+          $config.Run.Exit = $true
+          Invoke-Pester -Configuration $config
