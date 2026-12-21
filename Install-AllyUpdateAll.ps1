@@ -17,7 +17,24 @@
         powershell -ExecutionPolicy Bypass -File .\Install-AllyUpdateAll.ps1
 #>
 
+[CmdletBinding()]
+param(
+    [switch]$Force
+)
+
 $ErrorActionPreference = 'Stop'
+
+function Get-ScriptVersionFromFile {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return $null }
+    try {
+        $content = Get-Content -Path $Path -Raw -ErrorAction Stop
+        $m = [regex]::Match($content, '(?m)^\s*\$ScriptVersion\s*=\s*''(\d+\.\d+\.\d+(?:\.\d+)?)''')
+        if ($m.Success) { return [version]$m.Groups[1].Value }
+    }
+    catch { }
+    return $null
+}
 
 $installDir = Join-Path $env:USERPROFILE 'AllyUpdateAll'
 $source     = Join-Path $PSScriptRoot 'AllyUpdateAll.ps1'
@@ -35,9 +52,31 @@ if (-not (Test-Path $guiSource)) {
 }
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Copy-Item -Path $source -Destination $target -Force
-Copy-Item -Path $guiSource -Destination $guiTarget -Force
-Write-Host "Copied the updater and its window to $installDir"
+
+$fullSourceDir  = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\', '/')
+$fullInstallDir = [IO.Path]::GetFullPath($installDir).TrimEnd('\', '/')
+
+if ($fullSourceDir -ieq $fullInstallDir) {
+    Write-Host "Installer is already running from $installDir; keeping the scripts in place." -ForegroundColor Yellow
+}
+else {
+    $skipCopy = $false
+    $sourceVer = Get-ScriptVersionFromFile -Path $source
+    $targetVer = Get-ScriptVersionFromFile -Path $target
+    if (-not $Force -and $sourceVer -and $targetVer -and $targetVer -gt $sourceVer) {
+        Write-Host ("An updated version ({0}) is already installed in {1} (this installer has {2})." -f $targetVer, $installDir, $sourceVer) -ForegroundColor Yellow
+        $answer = Read-Host 'Overwrite with the older version? Type Y to downgrade'
+        if ($answer -ne 'Y' -and $answer -ne 'y') {
+            Write-Host 'Keeping the installed version. Refreshing the shortcut only.' -ForegroundColor Green
+            $skipCopy = $true
+        }
+    }
+    if (-not $skipCopy) {
+        Copy-Item -Path $source -Destination $target -Force
+        Copy-Item -Path $guiSource -Destination $guiTarget -Force
+        Write-Host "Copied the updater and its window to $installDir"
+    }
+}
 
 # The icon is built into this installer as base64, because the GitHub
 # download does not include icon.ico. A loose icon.ico next to the
@@ -944,3 +983,4 @@ Write-Host '  - Desktop: open Start and choose "Ally Update All".'
 Write-Host '  - Xbox full screen experience: Library button > My apps > "Ally Update All".'
 Write-Host '  The first launch asks for admin rights (that prompt needs a tap or the touchscreen),'
 Write-Host '  then the whole update run happens in one go.'
+Write-Host '  To uninstall later, run .\Uninstall-AllyUpdateAll.ps1.'

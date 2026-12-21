@@ -17,9 +17,10 @@
     When a finished run leaves a restart owed - because its own updates
     need one, or because one was already pending before the run started -
     the end screen offers a "Restart now" button: one confirmation, then
-    a 30-second countdown that shutdown /a can cancel. A check-only run
-    only ever offers it for a restart that was already pending; it
-    installed nothing, so it never asks to restart for its own work.
+    a 30-second countdown with an on-screen "Cancel restart" button. A
+    check-only run only ever offers it for a restart that was already
+    pending; it installed nothing, so it never asks to restart for its own
+    work.
 
     The step states come from reading the updater's own log lines as they
     stream in; the mapping lives in Get-LogLineInfo below and changes
@@ -27,66 +28,74 @@
 
     AllyUpdateAll.ps1 must sit in the same folder as this file.
     The window re-launches itself as administrator if needed.
+
+.PARAMETER FunctionsOnly
+    Load only the pure log-parsing helper functions (used by automated tests)
+    without elevating or opening the window.
 #>
+
+[CmdletBinding()]
+param(
+    [switch]$FunctionsOnly
+)
 
 $ErrorActionPreference = 'Stop'
 
-# ------------------------------------------------------------ elevation -----
-$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Start-Process powershell.exe -Verb RunAs -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`""
-    )
-    exit
-}
-
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
-
-$coreScript = Join-Path $PSScriptRoot 'AllyUpdateAll.ps1'
-if (-not (Test-Path $coreScript)) {
-    [System.Windows.Forms.MessageBox]::Show(
-        "AllyUpdateAll.ps1 was not found next to the GUI ($PSScriptRoot). Put both files in the same folder.",
-        'Ally Update All', 'OK', 'Error') | Out-Null
-    exit 1
-}
+$AppVersion = '1.3.3'
 
 # ------------------------------------------- log parsing (pure functions) -
 # These three functions turn the updater's streamed output into step states
 # and plain-English summaries. They touch no controls, so they can be
-# exercised on their own with sample log lines.
+# exercised on their own with sample log lines (e.g. via -FunctionsOnly).
 
 function Get-CompleteLines {
     # Splits streamed text into whole lines. Streamed chunks can end
-    # mid-line, so whatever is left over comes back in Buffer and the
-    # caller feeds it in again with the next chunk. Carriage returns are
-    # dropped: the caller re-adds proper CRLF when it shows a line.
+    # mid-line or mid-CRLF, so whatever is left over comes back in Buffer
+    # and the caller feeds it in again with the next chunk. ANSI escape
+    # sequences are stripped and carriage-return progress updates within a
+    # line collapse to the final non-blank frame.
     param([string]$Buffer, [string]$NewText)
 
-    $text = ($Buffer + $NewText).Replace("`r", '')
-    $parts = $text.Split("`n")
-    $lines = @()
-    if ($parts.Count -gt 1) { $lines = $parts[0..($parts.Count - 2)] }
-    if ($text.EndsWith("`n")) {
-        return [pscustomobject]@{ Lines = @($lines); Buffer = '' }
+    $text = $Buffer + $NewText
+    $lines = New-Object System.Collections.ArrayList
+    $start = 0
+    while ($true) {
+        $nl = $text.IndexOf("`n", $start)
+        if ($nl -lt 0) { break }
+        $rawLine = $text.Substring($start, $nl - $start)
+        $start = $nl + 1
+        $rawLine = [regex]::Replace($rawLine, '\x1B\[[0-?]*[ -/]*[@-~]', '')
+        $rawLine = $rawLine.TrimEnd("`r")
+        if ($rawLine.Contains("`r")) {
+            $segments = $rawLine.Split("`r")
+            $picked = ''
+            for ($i = $segments.Count - 1; $i -ge 0; $i--) {
+                if ($segments[$i].Trim().Length -gt 0) {
+                    $picked = $segments[$i]
+                    break
+                }
+            }
+            $rawLine = $picked
+        }
+        [void]$lines.Add($rawLine)
     }
-    return [pscustomobject]@{ Lines = @($lines); Buffer = $parts[$parts.Count - 1] }
+    return [pscustomobject]@{ Lines = @($lines.ToArray()); Buffer = $text.Substring($start) }
 }
 
 function Get-LogLineInfo {
     # Reads one updater log line and says what it means for the step list.
     # Returns $null for lines that change nothing, otherwise an object:
-    #   Step     - 0 self-update, 1 Windows Update, 2 Store apps,
-    #              3 BIOS check, 4 Armoury Crate; -1 when not step-bound
-    #   Kind     - Start, Activity, Done, Note, Problem or Flag
-    #   Detail   - short text for the step's row (Done, Note, Problem)
-    #   Activity - plain-English "what is happening now" (Start, Activity)
-    #   Attention- plain-English problem for the end-of-run summary
-    #   Flag     - run-wide flag name (Kind Flag): ReportOnly, FirstRun,
-    #              Reboot, RebootPreExisting, Summary, Problems, EngineDone
-    #   SetFlag  - side flag any kind can carry: BiosNewer (FlagText is
-    #              the version), BiosSkippedGui, BiosNoAc, BiosRan
+    #   Step      - 0 self-update, 1 Windows Update, 2 Store apps,
+    #               3 BIOS check, 4 Armoury Crate; -1 when not step-bound
+    #   Kind      - Start, Activity, Done, Note, Problem or Flag
+    #   Detail    - short text for the step's row (Done, Note, Problem)
+    #   Activity  - plain-English "what is happening now" (Start, Activity)
+    #   Attention - plain-English problem for the end-of-run summary
+    #   Flag      - run-wide flag name (Kind Flag): ReportOnly, FirstRun,
+    #               Reboot, RebootPreExisting, Summary, Problems
+    #   SetFlag   - side flag any kind can carry: BiosNewer (FlagText is
+    #               the version), BiosSkippedGui, BiosNoAc, BiosRan,
+    #               BiosCancelled
     param([string]$Line)
 
     if (-not $Line) { return $null }
@@ -158,9 +167,6 @@ function Get-LogLineInfo {
     if ($s -match '^A restart was already pending before this run') {
         $info.Kind = 'Flag'; $info.Flag = 'RebootPreExisting'; return $info
     }
-    if ($s -match '^Done\. Log saved to') {
-        $info.Kind = 'Flag'; $info.Flag = 'EngineDone'; return $info
-    }
     if ($s -match '^(\d+) step\(s\) reported problems') {
         $info.Kind = 'Flag'; $info.Flag = 'Problems'; $info.FlagText = $Matches[1]
         return $info
@@ -180,8 +186,23 @@ function Get-LogLineInfo {
         $info.Activity = "$($Matches[1]) Windows updates found..."
         return $info
     }
+    if ($s -match '^Skipping update that requires user input:') {
+        $info.Step = 1; $info.Kind = 'Problem'; $info.Detail = 'Needs manual install'
+        $info.Attention = 'At least one Windows update needs user input and was skipped. Install it in Windows Settings > Windows Update.'
+        return $info
+    }
     if ($s -match '^Downloading\.\.\.$') {
         $info.Step = 1; $info.Kind = 'Activity'; $info.Activity = 'Downloading Windows updates...'
+        return $info
+    }
+    if ($s -match '^Windows Update download failed:') {
+        $info.Step = 1; $info.Kind = 'Problem'; $info.Detail = 'Download failed'
+        $info.Attention = 'Windows Update failed while downloading updates. Show details to see the log.'
+        return $info
+    }
+    if ($s -match '^(\d+) update\(s\) failed to download\.') {
+        $info.Step = 1; $info.Kind = 'Problem'; $info.Detail = "$($Matches[1]) failed to download"
+        $info.Attention = "$($Matches[1]) Windows update(s) failed to download. Show details to see the log."
         return $info
     }
     if ($s -match '^Installing (\d+) update\(s\)') {
@@ -217,6 +238,9 @@ function Get-LogLineInfo {
         if ($Matches[3] -eq 'Failed' -or $Matches[3] -eq 'Aborted') {
             $info.Detail = "Update $($Matches[1]) of $($Matches[2]) did not install"
         }
+        elseif ($Matches[3] -eq 'SucceededWithErrors') {
+            $info.Detail = "Update $($Matches[1]) of $($Matches[2]) had warnings"
+        }
         else {
             $info.Detail = "Installed $($Matches[1]) of $($Matches[2])"
         }
@@ -225,8 +249,12 @@ function Get-LogLineInfo {
     if ($s -match '^Install result code: (\d+)') {
         $code = [int]$Matches[1]
         $info.Step = 1
-        if ($code -eq 2 -or $code -eq 3) {
+        if ($code -eq 2) {
             $info.Kind = 'Note'; $info.Detail = 'Installed'
+        }
+        elseif ($code -eq 3) {
+            $info.Kind = 'Problem'; $info.Detail = 'Finished with warnings'
+            $info.Attention = 'Windows Update finished, but reported errors on one or more updates (result code 3). Tap Show details to see the log.'
         }
         else {
             $info.Kind = 'Problem'; $info.Detail = 'Problem installing'
@@ -258,6 +286,10 @@ function Get-LogLineInfo {
         $info.Step = 2; $info.Kind = 'Note'; $info.Detail = "$($Matches[1]) waiting"
         return $info
     }
+    if ($s -match '^winget: nothing applicable to upgrade\.') {
+        $info.Step = 2; $info.Kind = 'Note'; $info.Detail = 'Up to date'
+        return $info
+    }
     if ($s -match '^winget exited with code') {
         $info.Step = 2; $info.Kind = 'Problem'; $info.Detail = 'Check did not finish'
         $info.Attention = 'The app update check did not finish properly. Show details to see the log.'
@@ -279,12 +311,18 @@ function Get-LogLineInfo {
     }
 
     # ---- step 3: ASUS BIOS check ----
-    if ($s -match '^Installed BIOS string:') {
-        if ($s -match 'RC73YA\.(\d+)') {
+    if ($s -match '^Installed BIOS string:\s+([^\s]+)') {
+        $biosToken = $Matches[1]
+        if ($biosToken -match '\.(\d+)$') {
             $info.Step = 3; $info.Kind = 'Note'; $info.Detail = "Installed: $($Matches[1])"
             return $info
         }
         return $null
+    }
+    if ($s -match '^Could not parse the installed BIOS version') {
+        $info.Step = 3; $info.Kind = 'Problem'; $info.Detail = 'Version unreadable'
+        $info.Attention = 'The installed BIOS version could not be read automatically. Check Armoury Crate SE (Settings, then Update Center) for BIOS updates.'
+        return $info
     }
     if ($s -match '^Asking the ASUS support service') {
         $info.Step = 3; $info.Kind = 'Activity'; $info.Activity = 'Asking ASUS for the latest BIOS...'
@@ -306,6 +344,11 @@ function Get-LogLineInfo {
     if ($s -match '^A newer BIOS is available: installed (\d+), latest (\d+)') {
         $info.Step = 3; $info.Kind = 'Note'; $info.Detail = "Newer BIOS $($Matches[2]) available"
         $info.SetFlag = 'BiosNewer'; $info.FlagText = $Matches[2]
+        return $info
+    }
+    if ($s -match '^The download link found .* does not match') {
+        $info.Step = 3; $info.Kind = 'Problem'; $info.Detail = 'Link failed safety check'
+        $info.Attention = 'A newer BIOS was listed, but its download link did not match this model on the official ASUS host, so it was not downloaded. Check Armoury Crate SE (Settings, then Update Center).'
         return $info
     }
     if ($s -match '^Downloading official package:') {
@@ -330,12 +373,27 @@ function Get-LogLineInfo {
         $info.Step = 3; $info.Kind = 'Note'; $info.Detail = 'BIOS installed'
         return $info
     }
-    if ($s -match '^The downloaded BIOS package failed its SHA-256 check') {
-        $info.Step = 3; $info.Kind = 'Problem'; $info.Detail = 'Download failed its safety check'
-        $info.Attention = 'A BIOS download did not pass its safety check, so it was not run. Nothing was changed.'
+    if ($s -match '^BIOS installer exited without completing') {
+        $info.Step = 3; $info.Kind = 'Note'; $info.Detail = 'BIOS not installed'
+        $info.SetFlag = 'BiosCancelled'
         return $info
     }
-    if ($s -match '^Could not find a direct download link') {
+    if ($s -match '^The ASUS API reply did not include a valid SHA-256') {
+        $info.Step = 3; $info.Kind = 'Problem'; $info.Detail = 'Missing safety checksum'
+        $info.Attention = 'ASUS did not supply a valid SHA-256 checksum for the BIOS download, so it was deleted and not run. Nothing was changed.'
+        return $info
+    }
+    if ($s -match '^The downloaded BIOS package failed its SHA-256 check') {
+        $info.Step = 3; $info.Kind = 'Problem'; $info.Detail = 'Download failed its safety check'
+        $info.Attention = 'A BIOS download did not pass its SHA-256 check, so it was deleted and not run. Nothing was changed.'
+        return $info
+    }
+    if ($s -match '^The downloaded BIOS package failed its Authenticode signature check') {
+        $info.Step = 3; $info.Kind = 'Problem'; $info.Detail = 'Signature check failed'
+        $info.Attention = 'A BIOS download did not carry a valid ASUSTeK digital signature, so it was deleted and not run. Nothing was changed.'
+        return $info
+    }
+    if ($s -match '^Could not find a (?:valid )?direct download link') {
         $info.Step = 3; $info.Kind = 'Problem'; $info.Detail = 'No download link'
         $info.Attention = 'A newer BIOS exists, but no direct download was found. Get it from Armoury Crate SE (Settings, then Update Center).'
         return $info
@@ -394,13 +452,16 @@ function Get-FinalSummary {
 
     if ($BiosNewer) {
         if ($BiosOutcome -eq 'SkippedGui') {
-            $lines += "A newer BIOS ($BiosNewer) was downloaded but not installed: firmware needs a deliberate yes, not a background run. It is saved in Downloads\AllyUpdateAll, ready to run while the Ally is plugged in."
+            $lines += "A newer BIOS ($BiosNewer) was downloaded and verified, but not installed: firmware needs a deliberate yes, not a background run. It is saved in Downloads\AllyUpdateAll, ready to run while the Ally is plugged in."
         }
         elseif ($BiosOutcome -eq 'NoAc') {
-            $lines += "A newer BIOS ($BiosNewer) was downloaded but not run, because the Ally was not plugged in. Plug in, then run it from Downloads\AllyUpdateAll."
+            $lines += "A newer BIOS ($BiosNewer) was downloaded and verified, but not run, because the Ally was not plugged in. Plug in, then run it from Downloads\AllyUpdateAll."
+        }
+        elseif ($BiosOutcome -eq 'Cancelled') {
+            $lines += "The BIOS installer ($BiosNewer) exited before completing, so no restart was scheduled for it. You can run it again from Downloads\AllyUpdateAll while plugged in."
         }
         elseif ($ReportOnly -and $BiosOutcome -eq 'None') {
-            $lines += "A newer BIOS ($BiosNewer) is available. A full update run will offer to install it."
+            $lines += "A newer BIOS ($BiosNewer) is available. Update everything will download it for you to run while plugged in."
         }
     }
     if ($RebootNeeded -and -not $ReportOnly) {
@@ -439,63 +500,161 @@ function Get-FinalSummary {
     return [pscustomobject]@{ Headline = $headline; Lines = @($lines); ShowRestart = $showRestart }
 }
 
+if ($FunctionsOnly) { return }
+
+# ------------------------------------------------------------ elevation -----
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    try {
+        Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`""
+        ) | Out-Null
+        exit 0
+    }
+    catch {
+        exit 1
+    }
+}
+
+# Opt into DPI awareness before creating any WinForms window so the UI stays
+# sharp on the handheld's 1080p display at 125%-150%+ scaling.
+try {
+    Add-Type -Namespace 'AllyNative' -Name 'Dpi' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetProcessDpiAwarenessContext(System.IntPtr value);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetProcessDPIAware();
+'@ -ErrorAction Stop
+    try {
+        if (-not [AllyNative.Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
+            [void][AllyNative.Dpi]::SetProcessDPIAware()
+        }
+    }
+    catch {
+        [void][AllyNative.Dpi]::SetProcessDPIAware()
+    }
+}
+catch { }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$coreScript = Join-Path $PSScriptRoot 'AllyUpdateAll.ps1'
+if (-not (Test-Path $coreScript)) {
+    [System.Windows.Forms.MessageBox]::Show(
+        "AllyUpdateAll.ps1 was not found next to the GUI ($PSScriptRoot). Put both files in the same folder.",
+        "Ally Update All v$AppVersion", 'OK', 'Error') | Out-Null
+    exit 1
+}
+
+# ----------------------------------------------------------- DPI scaling ----
+$script:dpiScale = 1.0
+try {
+    $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+    $script:dpiScale = [math]::Max(1.0, ($g.DpiX / 96.0))
+    $g.Dispose()
+}
+catch { $script:dpiScale = 1.0 }
+
+function Scale-Px {
+    param([int]$Px)
+    return [int][math]::Round($Px * $script:dpiScale)
+}
+
 # ---------------------------------------------------------------- form ------
+$script:collapsedHeight = Scale-Px 560
+$script:expandedHeight  = Scale-Px 780
+
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'Ally Update All'
-$form.Size = New-Object System.Drawing.Size(880, 520)
-$form.MinimumSize = New-Object System.Drawing.Size(720, 520)
+$form.Text = "Ally Update All v$AppVersion"
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+$form.Size = New-Object System.Drawing.Size((Scale-Px 900), $script:collapsedHeight)
+$form.MinimumSize = New-Object System.Drawing.Size((Scale-Px 740), (Scale-Px 540))
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 11)
+$form.Padding = New-Object System.Windows.Forms.Padding((Scale-Px 14))
 
 $iconPath = Join-Path $PSScriptRoot 'icon.ico'
 if (Test-Path $iconPath) {
     $form.Icon = New-Object System.Drawing.Icon($iconPath)
 }
 
+$layout = New-Object System.Windows.Forms.TableLayoutPanel
+$layout.Dock = 'Fill'
+$layout.ColumnCount = 1
+$layout.RowCount = 8
+[void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+for ($r = 0; $r -lt 7; $r++) {
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+}
+[void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$form.Controls.Add($layout)
+
+# Row 0: Header
+$headerPanel = New-Object System.Windows.Forms.TableLayoutPanel
+$headerPanel.AutoSize = $true
+$headerPanel.Dock = 'Top'
+$headerPanel.ColumnCount = 1
+$headerPanel.RowCount = 2
+$headerPanel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+[void]$headerPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$headerPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$headerPanel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
 $title = New-Object System.Windows.Forms.Label
 $title.Text = 'ROG Xbox Ally - update everything in one place'
 $title.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
 $title.AutoSize = $true
-$title.Location = New-Object System.Drawing.Point(16, 14)
-$form.Controls.Add($title)
+$title.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 2))
+$headerPanel.Controls.Add($title, 0, 0)
 
 $subtitle = New-Object System.Windows.Forms.Label
-$subtitle.Text = 'Windows Update, Microsoft Store apps and the ASUS BIOS check.'
+$subtitle.Text = "Windows Update, Microsoft Store apps and the ASUS BIOS check (v$AppVersion)."
 $subtitle.AutoSize = $true
-$subtitle.Location = New-Object System.Drawing.Point(16, 48)
-$form.Controls.Add($subtitle)
+$headerPanel.Controls.Add($subtitle, 0, 1)
+$layout.Controls.Add($headerPanel, 0, 0)
+
+# Row 1: Primary buttons
+$btnPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+$btnPanel.AutoSize = $true
+$btnPanel.WrapContents = $false
+$btnPanel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
 
 $btnCheck = New-Object System.Windows.Forms.Button
 $btnCheck.Text = 'Check only'
-$btnCheck.Size = New-Object System.Drawing.Size(240, 56)
-$btnCheck.Location = New-Object System.Drawing.Point(16, 84)
-$form.Controls.Add($btnCheck)
+$btnCheck.Size = New-Object System.Drawing.Size((Scale-Px 240), (Scale-Px 56))
+$btnCheck.Margin = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 12), 0)
+$btnPanel.Controls.Add($btnCheck)
 
 $btnUpdate = New-Object System.Windows.Forms.Button
 $btnUpdate.Text = 'Update everything'
-$btnUpdate.Size = New-Object System.Drawing.Size(240, 56)
-$btnUpdate.Location = New-Object System.Drawing.Point(272, 84)
-$form.Controls.Add($btnUpdate)
+$btnUpdate.Size = New-Object System.Drawing.Size((Scale-Px 240), (Scale-Px 56))
+$btnUpdate.Margin = New-Object System.Windows.Forms.Padding(0)
+$btnPanel.Controls.Add($btnUpdate)
+$layout.Controls.Add($btnPanel, 0, 1)
 
+# Row 2: Status line
 $status = New-Object System.Windows.Forms.Label
 $status.Text = 'Ready.'
 $status.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
-$status.Location = New-Object System.Drawing.Point(16, 150)
-$status.Size = New-Object System.Drawing.Size(832, 30)
-$status.Anchor = 'Top,Left,Right'
-$form.Controls.Add($status)
+$status.AutoSize = $true
+$status.Dock = 'Fill'
+$status.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 6))
+$layout.Controls.Add($status, 0, 2)
 
+# Row 3: Progress bar
 $progress = New-Object System.Windows.Forms.ProgressBar
-$progress.Location = New-Object System.Drawing.Point(16, 188)
-$progress.Size = New-Object System.Drawing.Size(832, 16)
-$progress.Anchor = 'Top,Left,Right'
+$progress.Dock = 'Fill'
+$progress.Height = Scale-Px 18
+$progress.MinimumSize = New-Object System.Drawing.Size(0, (Scale-Px 18))
 $progress.Minimum = 0
 $progress.Maximum = 5
 $progress.Value = 0
-$form.Controls.Add($progress)
+$progress.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 10))
+$layout.Controls.Add($progress, 0, 3)
 
-# Step rows: state, name, detail. Built in a loop so the parsing code and
-# the rows can never disagree about how many steps there are.
+# Row 4: Step rows (built in a loop so parsing and rows never disagree).
 $script:StepNames = @(
     'Self-update check'
     'Windows Update'
@@ -503,73 +662,115 @@ $script:StepNames = @(
     'ASUS BIOS check'
     'Armoury Crate'
 )
+$stepsTable = New-Object System.Windows.Forms.TableLayoutPanel
+$stepsTable.AutoSize = $true
+$stepsTable.Dock = 'Fill'
+$stepsTable.ColumnCount = 3
+$stepsTable.RowCount = $script:StepNames.Count
+$stepsTable.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+[void]$stepsTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, (Scale-Px 185))))
+[void]$stepsTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, (Scale-Px 225))))
+[void]$stepsTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+
 $script:stateLabels = @()
 $script:nameLabels = @()
 $script:detailLabels = @()
 for ($i = 0; $i -lt $script:StepNames.Count; $i++) {
-    $y = 214 + ($i * 30)
+    [void]$stepsTable.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
     $stateLbl = New-Object System.Windows.Forms.Label
-    $stateLbl.Location = New-Object System.Drawing.Point(16, $y)
-    $stateLbl.Size = New-Object System.Drawing.Size(180, 26)
-    $form.Controls.Add($stateLbl)
+    $stateLbl.AutoSize = $true
+    $stateLbl.Anchor = 'Left'
+    $stateLbl.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), (Scale-Px 8), (Scale-Px 4))
+    $stepsTable.Controls.Add($stateLbl, 0, $i)
     $script:stateLabels += $stateLbl
 
     $nameLbl = New-Object System.Windows.Forms.Label
     $nameLbl.Text = $script:StepNames[$i]
     $nameLbl.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
-    $nameLbl.Location = New-Object System.Drawing.Point(200, $y)
-    $nameLbl.Size = New-Object System.Drawing.Size(230, 26)
-    $form.Controls.Add($nameLbl)
+    $nameLbl.AutoSize = $true
+    $nameLbl.Anchor = 'Left'
+    $nameLbl.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), (Scale-Px 8), (Scale-Px 4))
+    $stepsTable.Controls.Add($nameLbl, 1, $i)
     $script:nameLabels += $nameLbl
 
     $detailLbl = New-Object System.Windows.Forms.Label
-    $detailLbl.Location = New-Object System.Drawing.Point(434, $y)
-    $detailLbl.Size = New-Object System.Drawing.Size(414, 26)
-    $detailLbl.Anchor = 'Top,Left,Right'
+    $detailLbl.AutoSize = $false
+    $detailLbl.Height = Scale-Px 28
+    $detailLbl.TextAlign = 'MiddleLeft'
+    $detailLbl.AutoEllipsis = $true
+    $detailLbl.Dock = 'Fill'
     $detailLbl.ForeColor = [System.Drawing.SystemColors]::GrayText
-    $form.Controls.Add($detailLbl)
+    $detailLbl.Margin = New-Object System.Windows.Forms.Padding(0, (Scale-Px 4), 0, (Scale-Px 4))
+    $stepsTable.Controls.Add($detailLbl, 2, $i)
     $script:detailLabels += $detailLbl
 }
+$layout.Controls.Add($stepsTable, 0, 4)
 
-$summaryLabel = New-Object System.Windows.Forms.Label
-$summaryLabel.Location = New-Object System.Drawing.Point(16, 372)
-$summaryLabel.Size = New-Object System.Drawing.Size(832, 54)
-$summaryLabel.Anchor = 'Top,Left,Right'
-$form.Controls.Add($summaryLabel)
+# Row 5: Scrollable summary box (never clips multi-line summaries).
+$summaryBox = New-Object System.Windows.Forms.TextBox
+$summaryBox.Multiline = $true
+$summaryBox.ReadOnly = $true
+$summaryBox.WordWrap = $true
+$summaryBox.BorderStyle = 'None'
+$summaryBox.ScrollBars = 'Vertical'
+$summaryBox.BackColor = $form.BackColor
+$summaryBox.TabStop = $false
+$summaryBox.Dock = 'Fill'
+$summaryBox.Height = Scale-Px 92
+$summaryBox.MinimumSize = New-Object System.Drawing.Size(0, (Scale-Px 92))
+$summaryBox.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
+$layout.Controls.Add($summaryBox, 0, 5)
+
+# Row 6: Secondary actions (touch-friendly 44px height)
+$actionPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+$actionPanel.AutoSize = $true
+$actionPanel.WrapContents = $false
+$actionPanel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (Scale-Px 8))
 
 $btnDetails = New-Object System.Windows.Forms.Button
 $btnDetails.Text = 'Show details'
-$btnDetails.Size = New-Object System.Drawing.Size(150, 32)
-$btnDetails.Location = New-Object System.Drawing.Point(16, 434)
-$form.Controls.Add($btnDetails)
+$btnDetails.Size = New-Object System.Drawing.Size((Scale-Px 165), (Scale-Px 44))
+$btnDetails.Margin = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 12), 0)
+$actionPanel.Controls.Add($btnDetails)
 
 # Only ever visible on the end screen, and only when the finished run
 # left a restart owed (Finish-Run decides, from Get-FinalSummary).
 $btnRestart = New-Object System.Windows.Forms.Button
 $btnRestart.Text = 'Restart now'
-$btnRestart.Size = New-Object System.Drawing.Size(170, 32)
-$btnRestart.Location = New-Object System.Drawing.Point(182, 434)
+$btnRestart.Size = New-Object System.Drawing.Size((Scale-Px 180), (Scale-Px 44))
+$btnRestart.Margin = New-Object System.Windows.Forms.Padding(0, 0, (Scale-Px 12), 0)
 $btnRestart.Visible = $false
-$form.Controls.Add($btnRestart)
+$actionPanel.Controls.Add($btnRestart)
 
+# Visible only during the 30-second restart countdown so handheld users can
+# cancel with one tap instead of opening Command Prompt for shutdown /a.
+$btnCancelRestart = New-Object System.Windows.Forms.Button
+$btnCancelRestart.Text = 'Cancel restart'
+$btnCancelRestart.Size = New-Object System.Drawing.Size((Scale-Px 180), (Scale-Px 44))
+$btnCancelRestart.Margin = New-Object System.Windows.Forms.Padding(0)
+$btnCancelRestart.Visible = $false
+$actionPanel.Controls.Add($btnCancelRestart)
+$layout.Controls.Add($actionPanel, 0, 6)
+
+# Row 7: Expandable raw log details pane
 $logBox = New-Object System.Windows.Forms.TextBox
 $logBox.Multiline = $true
 $logBox.ReadOnly = $true
 $logBox.ScrollBars = 'Vertical'
 $logBox.Font = New-Object System.Drawing.Font('Consolas', 10)
-$logBox.Location = New-Object System.Drawing.Point(16, 474)
-$logBox.Size = New-Object System.Drawing.Size(832, 200)
-$logBox.Anchor = 'Top,Bottom,Left,Right'
+$logBox.Dock = 'Fill'
 $logBox.Visible = $false
-$form.Controls.Add($logBox)
+$layout.Controls.Add($logBox, 0, 7)
 
 # ------------------------------------------------------------- run state ----
 $script:proc = $null
 $script:outFile = $null
 $script:errFile = $null
-$script:readPos = 0
-$script:errPos = 0
+$script:outBytePos = [long]0
+$script:errBytePos = [long]0
+$script:outDecoder = [System.Text.Encoding]::UTF8.GetDecoder()
+$script:errDecoder = [System.Text.Encoding]::UTF8.GetDecoder()
 $script:outBuffer = ''
 $script:errBuffer = ''
 
@@ -586,6 +787,7 @@ $script:rebootPreExisting = $false
 $script:summarySeen = $false
 $script:biosNewer = ''
 $script:biosOutcome = 'None'
+$script:restartSecondsLeft = 0
 $script:defaultActivity = @(
     'Checking for a newer AllyUpdateAll...'
     'Working on Windows Update...'
@@ -594,8 +796,6 @@ $script:defaultActivity = @(
     'Opening Armoury Crate...'
 )
 $script:detailsShown = $false
-$script:collapsedHeight = 520
-$script:expandedHeight = 720
 
 $symWaiting = [string][char]0x25CB
 $symRunning = [string][char]0x25CF
@@ -656,6 +856,16 @@ function Complete-RunningStep {
     }
 }
 
+function Remove-TempLogs {
+    foreach ($path in @($script:outFile, $script:errFile)) {
+        if ($path -and (Test-Path $path)) {
+            Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $script:outFile = $null
+    $script:errFile = $null
+}
+
 function Apply-LogInfo {
     param([pscustomobject]$Info)
 
@@ -665,6 +875,7 @@ function Apply-LogInfo {
             'BiosSkippedGui' { $script:biosOutcome = 'SkippedGui' }
             'BiosNoAc'       { $script:biosOutcome = 'NoAc' }
             'BiosRan'        { $script:biosOutcome = 'Ran' }
+            'BiosCancelled'  { $script:biosOutcome = 'Cancelled' }
         }
     }
 
@@ -727,11 +938,11 @@ function Apply-LogInfo {
         }
         'Flag' {
             switch ($Info.Flag) {
-                'ReportOnly' { $script:engineReportOnly = $true }
-                'FirstRun'   { $script:engineReportOnly = $true; $script:firstRun = $true }
-                'Reboot'     { $script:rebootNeeded = $true }
+                'ReportOnly'        { $script:engineReportOnly = $true }
+                'FirstRun'          { $script:engineReportOnly = $true; $script:firstRun = $true }
+                'Reboot'            { $script:rebootNeeded = $true }
                 'RebootPreExisting' { $script:rebootPreExisting = $true }
-                'Summary'    { $script:summarySeen = $true; Complete-RunningStep }
+                'Summary'           { $script:summarySeen = $true; Complete-RunningStep }
             }
         }
     }
@@ -749,11 +960,16 @@ function Reset-RunState {
     $script:rebootPreExisting = $false
     $script:summarySeen = $false
     $btnRestart.Visible = $false
+    $btnCancelRestart.Visible = $false
     $script:biosNewer = ''
     $script:biosOutcome = 'None'
+    $script:outBytePos = [long]0
+    $script:errBytePos = [long]0
+    $script:outDecoder = [System.Text.Encoding]::UTF8.GetDecoder()
+    $script:errDecoder = [System.Text.Encoding]::UTF8.GetDecoder()
     $script:outBuffer = ''
     $script:errBuffer = ''
-    $summaryLabel.Text = ''
+    $summaryBox.Text = ''
     for ($i = 0; $i -lt $script:stepState.Count; $i++) { Set-StepRow $i }
 }
 
@@ -789,32 +1005,46 @@ function Finish-Run {
     $btnRestart.Visible = [bool]$summary.ShowRestart
     $btnRestart.Enabled = $true
     if ($summary.Lines.Count -gt 0) {
-        $summaryLabel.Text = ($summary.Lines | ForEach-Object { '- ' + $_ }) -join "`r`n"
+        $summaryBox.Text = ($summary.Lines | ForEach-Object { '- ' + $_ }) -join "`r`n"
     }
     else {
-        $summaryLabel.Text = ''
+        $summaryBox.Text = ''
     }
 }
 
 # ------------------------------------------------------------- run logic ----
 function Read-NewText {
-    param([string]$Path, [ref]$Pos)
+    # Incrementally reads only newly appended bytes using a stateful UTF-8
+    # decoder so polling stays O(new bytes) and split multibyte characters at
+    # chunk boundaries are never corrupted.
+    param(
+        [string]$Path,
+        [ref]$BytePos,
+        [System.Text.Decoder]$Decoder
+    )
     if (-not $Path -or -not (Test-Path $Path)) { return '' }
     try {
-        # Read the whole file each tick (it is only a log): the child writes
-        # UTF-16, and re-reading lets .NET detect that from the BOM every
-        # time, where seeking to a byte offset would garble later chunks.
         # Share ReadWrite so reading never fights the child still writing.
         $stream = New-Object System.IO.FileStream($Path, 'Open', 'Read', 'ReadWrite')
         try {
-            $reader = New-Object System.IO.StreamReader($stream, $true)
-            $text = $reader.ReadToEnd()
+            if ($stream.Length -le $BytePos.Value) { return '' }
+            $readStart = $BytePos.Value
+            $toRead = [int]([math]::Min($stream.Length - $readStart, 1048576))
+            [void]$stream.Seek($readStart, 'Begin')
+            $bytes = New-Object byte[] $toRead
+            $read = $stream.Read($bytes, 0, $toRead)
+            if ($read -le 0) { return '' }
+            $BytePos.Value += $read
+            $charCount = $Decoder.GetCharCount($bytes, 0, $read, $false)
+            $chars = New-Object char[] $charCount
+            [void]$Decoder.GetChars($bytes, 0, $read, $chars, 0, $false)
+            $text = -join $chars
+            if ($readStart -eq 0 -and $text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) {
+                $text = $text.Substring(1)
+            }
+            return $text
         }
         finally { $stream.Dispose() }
-        if ($text.Length -le $Pos.Value) { return '' }
-        $new = $text.Substring($Pos.Value)
-        $Pos.Value = $text.Length
-        return $new
     }
     catch { return '' }
 }
@@ -837,21 +1067,41 @@ function Add-StreamText {
 }
 
 function Update-LogPane {
-    $newOut = Read-NewText -Path $script:outFile -Pos ([ref]$script:readPos)
-    if ($newOut) { Add-StreamText -Stream 'out' -Text $newOut }
-    $newErr = Read-NewText -Path $script:errFile -Pos ([ref]$script:errPos)
-    if ($newErr) { Add-StreamText -Stream 'err' -Text $newErr }
+    param([switch]$DrainAll)
+    $maxChunks = if ($DrainAll) { 256 } else { 8 }
+    for ($c = 0; $c -lt $maxChunks; $c++) {
+        $newOut = Read-NewText -Path $script:outFile -BytePos ([ref]$script:outBytePos) -Decoder $script:outDecoder
+        $newErr = Read-NewText -Path $script:errFile -BytePos ([ref]$script:errBytePos) -Decoder $script:errDecoder
+        if ($newOut) { Add-StreamText -Stream 'out' -Text $newOut }
+        if ($newErr) { Add-StreamText -Stream 'err' -Text $newErr }
+        if (-not $newOut -and -not $newErr) { break }
+    }
 }
 
 function Flush-LineBuffers {
-    # A run's last line may never get its newline; show and read it too.
+    # Flush any remaining trailing decoder bytes and partial lines without a
+    # terminating newline.
+    $emptyBytes = [byte[]]@()
     foreach ($which in @('out', 'err')) {
-        if ($which -eq 'out') { $buffer = $script:outBuffer } else { $buffer = $script:errBuffer }
-        $line = $buffer.Trim()
-        if ($line) {
-            $logBox.AppendText($line + "`r`n")
-            $info = Get-LogLineInfo -Line $line
-            if ($info) { Apply-LogInfo -Info $info }
+        $decoder = if ($which -eq 'out') { $script:outDecoder } else { $script:errDecoder }
+        $tailCount = $decoder.GetCharCount($emptyBytes, 0, 0, $true)
+        $tailText = ''
+        if ($tailCount -gt 0) {
+            $tailChars = New-Object char[] $tailCount
+            [void]$decoder.GetChars($emptyBytes, 0, 0, $tailChars, 0, $true)
+            $tailText = -join $tailChars
+        }
+        $buffer = if ($which -eq 'out') { $script:outBuffer } else { $script:errBuffer }
+        $combined = $buffer + $tailText
+        if ($combined.Length -gt 0) {
+            $flushed = Get-CompleteLines -Buffer '' -NewText ($combined + "`n")
+            foreach ($line in $flushed.Lines) {
+                if ($line.Trim().Length -gt 0) {
+                    $logBox.AppendText($line + "`r`n")
+                    $info = Get-LogLineInfo -Line $line
+                    if ($info) { Apply-LogInfo -Info $info }
+                }
+            }
         }
     }
     $script:outBuffer = ''
@@ -864,7 +1114,7 @@ $timer.Interval = 400
 $timer.Add_Tick({
     Update-LogPane
     if ($script:proc -and $script:proc.HasExited) {
-        Update-LogPane
+        Update-LogPane -DrainAll
         Flush-LineBuffers
         $timer.Stop()
         $btnCheck.Enabled = $true
@@ -881,6 +1131,7 @@ $timer.Add_Tick({
         }
         catch { $exitCode = $null }
         Finish-Run -ExitCode $exitCode
+        Remove-TempLogs
         $script:proc = $null
     }
 })
@@ -888,14 +1139,13 @@ $timer.Add_Tick({
 function Start-AllyRun {
     param([string[]]$ExtraArgs, [string]$StatusText)
 
+    Remove-TempLogs
     $btnCheck.Enabled = $false
     $btnUpdate.Enabled = $false
     Reset-RunState
     $script:runReportOnly = ($ExtraArgs -contains '-ReportOnly')
     $status.Text = $StatusText
     $logBox.Clear()
-    $script:readPos = 0
-    $script:errPos = 0
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'
     $script:outFile = Join-Path $env:TEMP ("AllyUpdateAll-gui-{0}.log" -f $stamp)
     $script:errFile = Join-Path $env:TEMP ("AllyUpdateAll-gui-{0}.err.log" -f $stamp)
@@ -915,6 +1165,7 @@ function Start-AllyRun {
     }
     catch {
         $script:proc = $null
+        Remove-TempLogs
         $btnCheck.Enabled = $true
         $btnUpdate.Enabled = $true
         $status.Text = 'Could not start the updater.'
@@ -925,37 +1176,72 @@ function Start-AllyRun {
 $btnCheck.Add_Click({ Start-AllyRun -ExtraArgs @('-ReportOnly') -StatusText 'Checking...' })
 $btnUpdate.Add_Click({ Start-AllyRun -ExtraArgs @() -StatusText 'Updating...' })
 
-# One-shot timer that closes the window a few seconds after a restart
-# has been set going, so the "how to cancel" note in the status line
-# gets a moment on screen first. By then the countdown belongs to
-# Windows (shutdown.exe), not to this window, so closing changes
-# nothing about the restart itself.
-$closeTimer = New-Object System.Windows.Forms.Timer
-$closeTimer.Interval = 5000
-$closeTimer.Add_Tick({
-    $closeTimer.Stop()
-    $form.Close()
+# Keep the window open during the 30-second countdown so handheld users can
+# cancel directly with one tap on "Cancel restart" instead of needing a
+# keyboard to run shutdown /a.
+$countdownTimer = New-Object System.Windows.Forms.Timer
+$countdownTimer.Interval = 1000
+$countdownTimer.Add_Tick({
+    $script:restartSecondsLeft--
+    if ($script:restartSecondsLeft -le 0) {
+        $countdownTimer.Stop()
+        $form.Close()
+        return
+    }
+    $status.Text = "Restarting in $($script:restartSecondsLeft) seconds. Tap Cancel restart to stop."
 })
 
 $btnRestart.Add_Click({
     $choice = [System.Windows.Forms.MessageBox]::Show(
         'Restart the Ally now? Anything unsaved in other apps will be lost.',
-        'Ally Update All', 'YesNo', 'Warning')
+        "Ally Update All v$AppVersion", 'YesNo', 'Warning')
     if ($choice -ne 'Yes') { return }
     $btnRestart.Enabled = $false
     $btnCheck.Enabled = $false
     $btnUpdate.Enabled = $false
-    $status.Text = 'Restarting in 30 seconds. To cancel, run shutdown /a in Command Prompt.'
+    $status.Text = 'Restarting in 30 seconds. Tap Cancel restart to stop.'
     $form.Refresh()
-    & shutdown.exe /r /t 30 /c 'AllyUpdateAll is restarting the Ally to finish updates. To cancel, run: shutdown /a' | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    try {
+        & shutdown.exe /r /t 30 /c 'AllyUpdateAll is restarting the Ally to finish updates. To cancel, run: shutdown /a' | Out-Null
+        $sdCode = $LASTEXITCODE
+    }
+    catch {
+        $sdCode = 1
+    }
+    if ($sdCode -ne 0) {
         $status.Text = 'The restart could not be started. Restart from the Start menu instead.'
         $btnRestart.Enabled = $true
         $btnCheck.Enabled = $true
         $btnUpdate.Enabled = $true
         return
     }
-    $closeTimer.Start()
+    $btnRestart.Visible = $false
+    $btnCancelRestart.Visible = $true
+    $btnCancelRestart.Enabled = $true
+    $script:restartSecondsLeft = 30
+    $countdownTimer.Start()
+})
+
+$btnCancelRestart.Add_Click({
+    $countdownTimer.Stop()
+    try {
+        & shutdown.exe /a | Out-Null
+        $abortCode = $LASTEXITCODE
+    }
+    catch {
+        $abortCode = 1
+    }
+    $btnCancelRestart.Visible = $false
+    $btnRestart.Visible = $true
+    $btnRestart.Enabled = $true
+    $btnCheck.Enabled = $true
+    $btnUpdate.Enabled = $true
+    if ($abortCode -eq 0) {
+        $status.Text = 'Restart cancelled.'
+    }
+    else {
+        $status.Text = 'Could not cancel the scheduled restart. Run shutdown /a in Command Prompt if needed.'
+    }
 })
 
 $btnDetails.Add_Click({
@@ -979,17 +1265,32 @@ for ($i = 0; $i -lt $script:stepState.Count; $i++) { Set-StepRow $i }
 $form.Add_FormClosing({
     param($sender, $e)
     if ($script:proc -and -not $script:proc.HasExited) {
+        $extraWarning = ''
+        if ($script:currentStep -eq 1 -or $script:currentStep -eq 3) {
+            $extraWarning = "`r`n`r`nWindows Update or a BIOS step is active; interrupting it may leave an update unfinished."
+        }
         $choice = [System.Windows.Forms.MessageBox]::Show(
-            'An update run is still going. Closing now stops it mid-run. Close anyway?',
-            'Ally Update All', 'YesNo', 'Warning')
+            "An update run is still going. Closing now stops it mid-run.$extraWarning`r`n`r`nClose anyway?",
+            "Ally Update All v$AppVersion", 'YesNo', 'Warning')
         if ($choice -ne 'Yes') {
             $e.Cancel = $true
             return
         }
+        $timer.Stop()
         # Kill the whole tree, not just the shell, so winget and friends
         # are not left running unseen.
         & taskkill.exe /PID $script:proc.Id /T /F | Out-Null
     }
+    $timer.Stop()
+    $countdownTimer.Stop()
+    Remove-TempLogs
 })
 
-[void]$form.ShowDialog()
+try {
+    [void]$form.ShowDialog()
+}
+finally {
+    $timer.Dispose()
+    $countdownTimer.Dispose()
+    $form.Dispose()
+}
